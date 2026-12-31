@@ -121,6 +121,27 @@ let grib2_bytes: Vec<u8> = w.finish()?
 | Section 6 Bit-Map `254` (Reuse Previous Bit-Map) | Beyond upstream | `grib 0.21.2` decoder accepts only `0` and `255`; `grib2_meteo` resolves `254` seamlessly inside `SubMessageIter` |
 | WMO GRIB2 Writer (`Grib2Writer`) | Full | Emits multi-message / multi-submessage GRIB2 files (`5.0` & `5.4`, all 5 grids, `4.0`/`4.1`/`4.8`, optional bitmaps) |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `grib` 0.21.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`15325792716576350453`), ABBA interleaving, and `5×` liveness gates. Full harness and all 189 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 185-grib2-meteo Benchmark Workload (WMO FM 92 GRIB Edition 2 Meteorological Grid Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.166 ms/call | 0.309 ms/call | **Blood 1.87× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1836 KiB | 2388 KiB | -23% |
+| **Native ELF binary** (stripped release) | 179.2 KiB | 348.3 KiB | -49% |
+| **Release build time** (cold) | 1.8s | 10.7s | 5.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.214 ms/call | 0.778 ms/call | **Blood 3.63× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 42.5 KiB / **14.1 KiB** | 76.1 KiB / 30.1 KiB | -53% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 23.6 KiB / **10.7 KiB** | 68.3 KiB / 29.5 KiB | -64% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (0.91s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.87× faster natively** (`0.166 ms` vs `0.309 ms`) and **Blood is 3.63× faster in WASM32** (-64% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -23% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions.
