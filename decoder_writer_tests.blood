@@ -1,0 +1,581 @@
+/// Unit and round-trip tests for GRIB2 Section 7 decoders (`BitReader`, Template 5.0
+/// Simple Packing, Template 5.2 Complex Packing, Template 5.3 Complex Packing + 1st/2nd
+/// Order Spatial Differencing, Template 5.4 IEEE 32/64-bit) and `Grib2Writer`.
+namespace grib2_meteo
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+// ---------------------------------------------------------------------------
+// 1. BitReader & BitWriter across widths 1..=32 + grib-rs vectors
+// ---------------------------------------------------------------------------
+
+test "bit_reader_grib_rs_reference_vectors" {
+    let slice: [u8; 5] = [0u8, 255u8, 255u8, 0u8, 0u8]
+
+    // 2-bit reads
+    let r2: BitReader = BitReader.new(slice)
+    assert r2.read_bits(2u32)? == 0u32
+    assert r2.read_bits(2u32)? == 0u32
+    assert r2.read_bits(2u32)? == 0u32
+    assert r2.read_bits(2u32)? == 0u32
+    assert r2.read_bits(2u32)? == 3u32
+    assert r2.read_bits(2u32)? == 3u32
+
+    // 5-bit reads (8 values = 40 bits)
+    let r5: BitReader = BitReader.new(slice)
+    assert r5.read_bits(5u32)? == 0b00000u32
+    assert r5.read_bits(5u32)? == 0b00011u32
+    assert r5.read_bits(5u32)? == 0b11111u32
+    assert r5.read_bits(5u32)? == 0b11111u32
+    assert r5.read_bits(5u32)? == 0b11110u32
+    assert r5.read_bits(5u32)? == 0b00000u32
+    assert r5.read_bits(5u32)? == 0b00000u32
+    assert r5.read_bits(5u32)? == 0b00000u32
+
+    // 9-bit reads
+    let r9: BitReader = BitReader.new(slice)
+    assert r9.read_bits(9u32)? == 0b0_0000_0001u32
+    assert r9.read_bits(9u32)? == 0b1_1111_1111u32
+    assert r9.read_bits(9u32)? == 0b1_1111_1000u32
+    assert r9.read_bits(9u32)? == 0b0_0000_0000u32
+
+    // 13-bit reads
+    let r13: BitReader = BitReader.new(slice)
+    assert r13.read_bits(13u32)? == 0b0_0000_0001_1111u32
+    assert r13.read_bits(13u32)? == 0b1_1111_1111_1100u32
+    assert r13.read_bits(13u32)? == 0b0_0000_0000_0000u32
+
+    // Arbitrary bit offset = 7
+    let roff: BitReader = BitReader.at_bit(slice, 7u64)
+    assert roff.read_bits(2u32)? == 0b01u32
+}
+
+test "bit_writer_reader_roundtrip_all_widths_1_to_32" {
+    let w: u32 = 1u32
+    while w <= 32u32 {
+        let bw: BitWriter = BitWriter.new()
+        let mask: u64 = if w == 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << w.to_u64()) - 1u64 }
+        let k: u64 = 0u64
+        while k < 17u64 {
+            let v: u32 = (((k * 2654435761u64) ^ (w.to_u64() * 131u64)) & mask).to_u32()
+            bw.write_bits(v, w)
+            k += 1u64
+        }
+        let bytes: Vec<u8> = bw.finish()
+        let br: BitReader = BitReader.new(bytes.view_of())
+        let j: u64 = 0u64
+        while j < 17u64 {
+            let expected: u32 = (((j * 2654435761u64) ^ (w.to_u64() * 131u64)) & mask).to_u32()
+            let actual: u32 = br.read_bits(w)?
+            assert actual == expected
+            j += 1u64
+        }
+        w += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Template 5.0 — Simple Packing (bpv 0, 8, 10, 12, 16, negative E & D, bitmap)
+// ---------------------------------------------------------------------------
+
+/// Helper: assemble a minimal valid single-submessage GRIB2 buffer from raw Sections 5, 6, 7.
+priv fn build_raw_grib2_s567(num_points: u32, sec5_body: [u8], sec6_body: [u8], sec7_body: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Section 0 (16B)
+    b.push_bytes(GRIB_MAGIC)
+    b.push_u16_be(0u16)
+    b.push_byte(0u8)
+    b.push_byte(2u8)
+    b.push_u64_be(0u64)
+    // Section 1 (21B)
+    b.push_u32_be(21u32); b.push_byte(1u8)
+    b.push_u16_be(7u16); b.push_u16_be(0u16)
+    b.push_byte(2u8); b.push_byte(1u8); b.push_byte(1u8)
+    b.push_u16_be(2026u16); b.push_byte(12u8); b.push_byte(31u8)
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    b.push_byte(0u8); b.push_byte(1u8)
+    // Section 3 (72B, Template 3.0)
+    b.push_u32_be(72u32); b.push_byte(3u8); b.push_byte(0u8)
+    b.push_u32_be(num_points); b.push_byte(0u8); b.push_byte(0u8); b.push_u16_be(0u16)
+    // EarthShape (16B)
+    b.push_byte(6u8); b.push_byte(0u8); b.push_u32_be(0u32)
+    b.push_byte(0u8); b.push_u32_be(0u32); b.push_byte(0u8); b.push_u32_be(0u32)
+    // Grid (42B)
+    b.push_u32_be(num_points); b.push_u32_be(1u32)
+    b.push_u32_be(0u32); b.push_u32_be(0xFFFF_FFFFu32)
+    b.push_u32_be(0u32); b.push_u32_be(0u32); b.push_byte(0x30u8)
+    b.push_u32_be(0u32); b.push_u32_be(1_000_000u32)
+    b.push_u32_be(1_000_000u32); b.push_u32_be(0u32); b.push_byte(0u8)
+    // Section 4 (34B, Template 4.0)
+    b.push_u32_be(34u32); b.push_byte(4u8); b.push_u16_be(0u16); b.push_u16_be(0u16)
+    let k: u64 = 0u64
+    while k < 25u64 {
+        b.push_byte(0u8)
+        k += 1u64
+    }
+    // Section 5
+    b.push_u32_be((5u64 + sec5_body.len()).to_u32()); b.push_byte(5u8); b.push_bytes(sec5_body)
+    // Section 6
+    b.push_u32_be((5u64 + sec6_body.len()).to_u32()); b.push_byte(6u8); b.push_bytes(sec6_body)
+    // Section 7
+    b.push_u32_be((5u64 + sec7_body.len()).to_u32()); b.push_byte(7u8); b.push_bytes(sec7_body)
+    // Section 8
+    b.push_bytes(GRIB_END_MAGIC)
+    let total: u64 = b.len()
+    let sl: [u8] = b.slice_mut(8u64, 16u64)
+    sl[0u64] = ((total >> 56u64) & 0xFFu64).to_u8()
+    sl[1u64] = ((total >> 48u64) & 0xFFu64).to_u8()
+    sl[2u64] = ((total >> 40u64) & 0xFFu64).to_u8()
+    sl[3u64] = ((total >> 32u64) & 0xFFu64).to_u8()
+    sl[4u64] = ((total >> 24u64) & 0xFFu64).to_u8()
+    sl[5u64] = ((total >> 16u64) & 0xFFu64).to_u8()
+    sl[6u64] = ((total >> 8u64) & 0xFFu64).to_u8()
+    sl[7u64] = (total & 0xFFu64).to_u8()
+    b.into_vec()
+}
+
+test "template_5_0_simple_packing_grib_rs_vector_negative_E" {
+    // Exact test vector from grib-rs/src/decoder/simple.rs:
+    // ref_val = 0x353e6bf6, E = -26 (0x801a), D = 0, bpv = 16, codes = [6, 13]
+    let s5: [u8; 16] = [
+        0u8, 0u8, 0u8, 2u8, // num_values = 2
+        0u8, 0u8,           // template 5.0
+        0x35u8, 0x3Eu8, 0x6Bu8, 0xF6u8, // R
+        0x80u8, 0x1Au8,     // E = -26 (sign-magnitude)
+        0x00u8, 0x00u8,     // D = 0
+        0x10u8, 0x00u8,     // bpv = 16, orig = 0
+    ]
+    let s6: [u8; 1] = [0xFFu8]
+    let s7: [u8; 4] = [0x00u8, 0x06u8, 0x00u8, 0x0Du8]
+    let raw: Vec<u8> = build_raw_grib2_s567(2u32, s5, s6, s7)
+
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = it.next()? else { assert false; return }
+    let out: [f32; 2] = [0.0f32; 2]
+    assert decode_values_into(sub, mut out)? == 2u64
+    assert approx_f32(out[0u64], 7.9878316e-7f32, 1.0e-9f32)
+    assert approx_f32(out[1u64], 9.030913e-7f32, 1.0e-9f32)
+}
+
+test "template_5_0_bpv_0_8_10_12_16_and_negative_D" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(5u32, 2u32, 10_000_000i32, 0i32, 9_000_000i32, 4_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(103u8, 0i8, 2i32))
+    let vals: [f32; 10] = [
+        -10.0f32, -9.75f32, -9.5f32, -9.25f32, -9.0f32,
+        -8.75f32, -8.5f32, -8.25f32, -8.0f32, -7.75f32,
+    ]
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    // Sub 0: bpv = 0 constant field with D = 2 -> R * 10^(-2) = 101325 * 0.01 = 1013.25
+    w.add_field_simple(p, 101325.0f32, 0i16, 2i16, 0u8, [1013.25f32; 10])?
+    // Sub 1: bpv = 8, E = -2 (step 0.25), D = 0
+    w.add_field_simple(p, -10.0f32, -2i16, 0i16, 8u8, vals)?
+    // Sub 2: bpv = 10, E = -2, D = 0
+    w.add_field_simple(p, -10.0f32, -2i16, 0i16, 10u8, vals)?
+    // Sub 3: bpv = 12, E = -2, D = 0
+    w.add_field_simple(p, -10.0f32, -2i16, 0i16, 12u8, vals)?
+    // Sub 4: bpv = 16, E = -2, D = 0
+    w.add_field_simple(p, -10.0f32, -2i16, 0i16, 16u8, vals)?
+    // Sub 5: bpv = 12, E = 0, D = -1 (negative D -> multiply by 10!)
+    let big_vals: [f32; 10] = [100.0f32, 110.0f32, 120.0f32, 130.0f32, 140.0f32, 150.0f32, 160.0f32, 170.0f32, 180.0f32, 190.0f32]
+    w.add_field_simple(p, 10.0f32, 0i16, -1i16, 12u8, big_vals)?
+    // Sub 6: bpv = 0 with bitmap!
+    let nan: f32 = std.f32.NAN
+    w.add_field_simple(p, 250.0f32, 0i16, 0i16, 0u8, [250.0f32, nan, 250.0f32, nan, 250.0f32, 250.0f32, 250.0f32, 250.0f32, nan, 250.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let out: [f32; 10] = [0.0f32; 10]
+
+    // Sub 0 (bpv = 0, D = 2)
+    let .Some(s0) = it.next()? else { assert false; return }
+    assert decode_values_into(s0, mut out)? == 10u64
+    assert approx_f32(out[0u64], 1013.25f32, 1.0e-4f32)
+    assert approx_f32(out[9u64], 1013.25f32, 1.0e-4f32)
+
+    // Subs 1..4 (bpv = 8, 10, 12, 16 — exact bit-for-bit!)
+    let sidx: u32 = 0u32
+    while sidx < 4u32 {
+        let .Some(sub) = it.next()? else { assert false; return }
+        assert decode_values_into(sub, mut out)? == 10u64
+        let i: u64 = 0u64
+        while i < 10u64 {
+            assert out[i].to_bits() == vals[i].to_bits()
+            i += 1u64
+        }
+        sidx += 1u32
+    }
+
+    // Sub 5 (negative D = -1)
+    let .Some(s5) = it.next()? else { assert false; return }
+    assert decode_values_into(s5, mut out)? == 10u64
+    let j: u64 = 0u64
+    while j < 10u64 {
+        assert out[j].to_bits() == big_vals[j].to_bits()
+        j += 1u64
+    }
+
+    // Sub 6 (bpv = 0 + bitmap)
+    let .Some(s6) = it.next()? else { assert false; return }
+    assert decode_values_into(s6, mut out)? == 10u64
+    assert out[0u64] == 250.0f32 && out[1u64].is_nan() && out[2u64] == 250.0f32
+    assert out[3u64].is_nan() && out[8u64].is_nan() && out[9u64] == 250.0f32
+    assert it.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Template 5.2 — Complex Packing & Template 5.3 — Spatial Differencing
+// ---------------------------------------------------------------------------
+
+priv fn build_sec5_complex(
+    num_encoded: u32,
+    template_num: u16,
+    ref_val: f32,
+    bpv: u8,
+    mvm: u8,
+    ng: u32,
+    gw_ref: u8,
+    gw_bits: u8,
+    gl_ref: u32,
+    gl_inc: u8,
+    gl_last: u32,
+    gl_bits: u8,
+    sd_order: u8,
+    sd_octets: u8,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_be(num_encoded)
+    b.push_u16_be(template_num)
+    b.push_u32_be(ref_val.to_bits())
+    b.push_u16_be(0u16) // E = 0
+    b.push_u16_be(0u16) // D = 0
+    b.push_byte(bpv)
+    b.push_byte(0u8)    // orig_field_type = 0
+    b.push_byte(1u8)    // group_splitting_method = 1
+    b.push_byte(mvm)    // missing_value_management
+    b.push_u32_be(0u32) // primary_missing
+    b.push_u32_be(0u32) // secondary_missing
+    b.push_u32_be(ng)
+    b.push_byte(gw_ref)
+    b.push_byte(gw_bits)
+    b.push_u32_be(gl_ref)
+    b.push_byte(gl_inc)
+    b.push_u32_be(gl_last)
+    b.push_byte(gl_bits)
+    if template_num == DATA_TEMPLATE_COMPLEX_SPATIAL {
+        b.push_byte(sd_order)
+        b.push_byte(sd_octets)
+    }
+    b.into_vec()
+}
+
+test "template_5_2_complex_packing_multi_group_and_missing_values" {
+    // Exact vector from grib-rs/src/decoder/complex.rs:
+    // 5 points, 2 groups, bpv=2, gw_ref=0, gw_bits=2, gl_ref=1, gl_inc=1, gl_last=3, gl_bits=2
+    // refs=[1,2], widths=[1,2], first_len_desc=1 (->len 2), vals=[0,1] & [2,0,3]
+    // decoded ints = [1, 2, 4, 2, 5]
+    let s5: Vec<u8> = build_sec5_complex(
+        5u32, DATA_TEMPLATE_COMPLEX, 0.0f32, 2u8, 0u8,
+        2u32, 0u8, 2u8, 1u32, 1u8, 3u32, 2u8, 0u8, 0u8,
+    )
+    let raw: Vec<u8> = build_raw_grib2_s567(5u32, s5.view_of(), [0xFFu8], [0x60u8, 0x60u8, 0x40u8, 0x63u8])
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = it.next()? else { assert false; return }
+    let out: [f32; 5] = [0.0f32; 5]
+    assert decode_values_into(sub, mut out)? == 5u64
+    assert out[0u64] == 1.0f32 && out[1u64] == 2.0f32 && out[2u64] == 4.0f32
+    assert out[3u64] == 2.0f32 && out[4u64] == 5.0f32
+
+    // Constant groups (width == 0) + primary/secondary missing values (mvm = 2, bpv = 2 -> miss1=3, miss2=2)
+    // 3 groups: refs = [1, 3 (miss1), 2 (miss2)], lengths = [2, 1, 1] -> total 4 points
+    // refs bits (3 * 2 = 6 bits): 01_11_10_00 = 0x78
+    let s5_c: Vec<u8> = build_sec5_complex(
+        4u32, DATA_TEMPLATE_COMPLEX, 10.0f32, 2u8, 2u8,
+        3u32, 0u8, 0u8, 1u32, 1u8, 1u32, 1u8, 0u8, 0u8,
+    )
+    // gl_bits = 1 for 3 groups -> 1 byte: first group l_raw=1 (len=2), second group l_raw=0 (len=1) -> 0b1000_0000 = 0x80
+    let raw_c: Vec<u8> = build_raw_grib2_s567(4u32, s5_c.view_of(), [0xFFu8], [0x78u8, 0x80u8])
+    let it_c: Grib2StreamIter = Grib2StreamIter.new(raw_c.view_of())
+    let .Some(sub_c) = it_c.next()? else { assert false; return }
+    let out_c: [f32; 4] = [0.0f32; 4]
+    assert decode_values_into(sub_c, mut out_c)? == 4u64
+    assert out_c[0u64] == 11.0f32 && out_c[1u64] == 11.0f32
+    assert out_c[2u64].is_nan() && out_c[3u64].is_nan()
+}
+
+test "template_5_3_spatial_differencing_1st_and_2nd_order" {
+    // 1st-order spatial differencing:
+    // Sequence of true integers: [100, 99, 101, 98, 102]
+    // 1st differences (after first0=100): [0, -1, +2, -3, +4]; z_min = -3 (0x83 in 1B sign-mag)
+    // Shifted nonnegative values (val - z_min): [3, 2, 5, 0, 7] (fit in 3 bits, group ref=0, width=3)
+    let bw1: BitWriter = BitWriter.new()
+    bw1.write_bits(3u32, 3u32)
+    bw1.write_bits(2u32, 3u32)
+    bw1.write_bits(5u32, 3u32)
+    bw1.write_bits(0u32, 3u32)
+    bw1.write_bits(7u32, 3u32)
+    let packed1: Vec<u8> = bw1.finish()
+
+    let s7_1: std.bytes.Bytes = std.bytes.Bytes.new()
+    s7_1.push_byte(100u8)   // first0 = 100 (unsigned 1B)
+    s7_1.push_byte(0x83u8)  // z_min = -3 (sign-magnitude 1B)
+    // 1 group: bpv=0 (0B refs), gw_bits=0 with gw_ref=3 (0B widths), gl_bits=0 with gl_last=5 (0B lens)
+    s7_1.push_bytes(packed1.view_of())
+
+    let s5_1: Vec<u8> = build_sec5_complex(
+        5u32, DATA_TEMPLATE_COMPLEX_SPATIAL, 0.0f32, 0u8, 0u8,
+        1u32, 3u8, 0u8, 0u32, 1u8, 5u32, 0u8,
+        1u8, 1u8, // 1st-order, 1 octet per extra descriptor
+    )
+    let raw1: Vec<u8> = build_raw_grib2_s567(5u32, s5_1.view_of(), [0xFFu8], s7_1.view_of())
+    let it1: Grib2StreamIter = Grib2StreamIter.new(raw1.view_of())
+    let .Some(sub1) = it1.next()? else { assert false; return }
+    let out1: [f32; 5] = [0.0f32; 5]
+    assert decode_values_into(sub1, mut out1)? == 5u64
+    assert out1[0u64] == 100.0f32 && out1[1u64] == 99.0f32 && out1[2u64] == 101.0f32
+    assert out1[3u64] == 98.0f32 && out1[4u64] == 102.0f32
+
+    // 2nd-order spatial differencing with high-bit unsigned initial values (2-byte descriptors)
+    // first0 = 127 (0x007F), first1 = 32768 (0x8000 — unsigned!), z_min = -1 (0x8001 — sign-mag!)
+    // diffs (after subtracting z_min = -1 -> adding +1):
+    // idx0 -> 127, idx1 -> 32768,
+    // idx2: raw_diff = 0 -> v = 0 + 2*32768 - 127 = 65409 (shifted = 1)
+    // idx3: raw_diff = -1 -> v = -1 + 2*65409 - 32768 = 98049 (shifted = 0)
+    let bw2: BitWriter = BitWriter.new()
+    bw2.write_bits(0u32, 2u32) // dummy for first0
+    bw2.write_bits(0u32, 2u32) // dummy for first1
+    bw2.write_bits(1u32, 2u32) // 1 + (-1) = 0
+    bw2.write_bits(0u32, 2u32) // 0 + (-1) = -1
+    let packed2: Vec<u8> = bw2.finish()
+
+    let s7_2: std.bytes.Bytes = std.bytes.Bytes.new()
+    s7_2.push_u16_be(127u16)
+    s7_2.push_u16_be(32768u16)
+    s7_2.push_u16_be(0x8001u16) // z_min = -1
+    s7_2.push_bytes(packed2.view_of())
+
+    let s5_2: Vec<u8> = build_sec5_complex(
+        4u32, DATA_TEMPLATE_COMPLEX_SPATIAL, 0.0f32, 0u8, 0u8,
+        1u32, 2u8, 0u8, 0u32, 1u8, 4u32, 0u8,
+        2u8, 2u8, // 2nd-order, 2 octets per extra descriptor
+    )
+    let raw2: Vec<u8> = build_raw_grib2_s567(4u32, s5_2.view_of(), [0xFFu8], s7_2.view_of())
+    let it2: Grib2StreamIter = Grib2StreamIter.new(raw2.view_of())
+    let .Some(sub2) = it2.next()? else { assert false; return }
+    let out2: [f32; 4] = [0.0f32; 4]
+    assert decode_values_into(sub2, mut out2)? == 4u64
+    assert out2[0u64] == 127.0f32
+    assert out2[1u64] == 32768.0f32
+    assert out2[2u64] == 65409.0f32
+    assert out2[3u64] == 98049.0f32
+}
+
+test "template_5_2_and_5_3_reject_truncated_and_invalid_descriptors" {
+    // Truncated complex metadata (only 2 bytes where 3 needed)
+    let s5: Vec<u8> = build_sec5_complex(
+        1u32, DATA_TEMPLATE_COMPLEX, 0.0f32, 1u8, 0u8,
+        1u32, 0u8, 1u8, 0u32, 1u8, 1u32, 1u8, 0u8, 0u8,
+    )
+    let raw: Vec<u8> = build_raw_grib2_s567(1u32, s5.view_of(), [0xFFu8], [0u8, 0u8])
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = it.next()? else { assert false; return }
+    let out: [f32; 1] = [0.0f32; 1]
+    let got_err: bool = false
+    let _ = decode_values_into(sub, mut out) catch {
+        Grib2Error.DataLengthMismatch { .. } => { got_err = true; 0u64 },
+        _ => { assert false; 0u64 },
+    }
+    assert got_err
+
+    // Truncated spatial differencing extra descriptors (3 bytes where 4 needed)
+    let s5_sd: Vec<u8> = build_sec5_complex(
+        1u32, DATA_TEMPLATE_COMPLEX_SPATIAL, 0.0f32, 1u8, 0u8,
+        1u32, 0u8, 1u8, 0u32, 1u8, 1u32, 1u8, 1u8, 2u8,
+    )
+    let raw_sd: Vec<u8> = build_raw_grib2_s567(1u32, s5_sd.view_of(), [0xFFu8], [0u8, 0u8, 0u8])
+    let it_sd: Grib2StreamIter = Grib2StreamIter.new(raw_sd.view_of())
+    let .Some(sub_sd) = it_sd.next()? else { assert false; return }
+    let got_sd_err: bool = false
+    let _ = decode_values_into(sub_sd, mut out) catch {
+        Grib2Error.DataLengthMismatch { .. } => { got_sd_err = true; 0u64 },
+        _ => { assert false; 0u64 },
+    }
+    assert got_sd_err
+}
+
+// ---------------------------------------------------------------------------
+// 4. Template 5.4 — IEEE Floating Point (32-bit & 64-bit, with & without bitmap)
+// ---------------------------------------------------------------------------
+
+test "template_5_4_ieee_f32_and_f64_roundtrip_with_bitmap" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 18u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(3u32, 2u32, 0i32, 0i32, 1_000_000i32, 2_000_000i32, 1_000_000u32, 1_000_000u32, 0x40u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(100u8, 0i8, 50000i32))
+    let nan32: f32 = std.f32.NAN
+    let nan64: f64 = std.f64.NAN
+    let v32: [f32; 6] = [-273.15f32, -0.0f32, nan32, 0.0f32, 101325.125f32, 3.1415927f32]
+    let v64: [f64; 6] = [-273.15123456789f64, nan64, 1.0e-30f64, 101325.987654321f64, 0.0f64, 3.141592653589793f64]
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    w.add_field_ieee_f32(p, v32)?
+    w.add_field_ieee_f64(p, v64)?
+    let raw: Vec<u8> = w.finish()?
+
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(s32) = it.next()? else { assert false; return }
+    let out32: [f32; 6] = [0.0f32; 6]
+    assert decode_values_into(s32, mut out32)? == 6u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert f32_canonical_bits(out32[i]) == f32_canonical_bits(v32[i])
+        i += 1u64
+    }
+
+    let .Some(s64) = it.next()? else { assert false; return }
+    // Decode IEEE 64-bit into f64 (exact bit-for-bit!) and into f32
+    let out64: [f64; 6] = [0.0f64; 6]
+    assert decode_ieee_f64_into(s64, mut out64)? == 6u64
+    let j: u64 = 0u64
+    while j < 6u64 {
+        if v64[j].is_nan() {
+            assert out64[j].is_nan()
+        } else {
+            assert out64[j].to_bits() == v64[j].to_bits()
+        }
+        j += 1u64
+    }
+
+    let out64_as_32: [f32; 6] = [0.0f32; 6]
+    assert decode_values_into(s64, mut out64_as_32)? == 6u64
+    assert out64_as_32[1u64].is_nan()
+    assert out64_as_32[5u64].to_bits() == v64[5u64].to_f32().to_bits()
+    assert it.next()? is .None
+}
+
+test "template_5_0_odd_bit_widths_and_writer_codes_api" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(5u32, 3u32, 0i32, 0i32, 2_000_000i32, 4_000_000i32, 1_000_000u32, 1_000_000u32, 0x40u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    let bpvs: [u8; 7] = [1u8, 3u8, 5u8, 7u8, 9u8, 13u8, 24u8]
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    let bi: u64 = 0u64
+    while bi < 7u64 {
+        let bpv: u8 = bpvs[bi]
+        let mask: u32 = (1u32 << bpv.to_u32()) - 1u32
+        let codes: Vec<u32> = Vec.with_capacity<u32>(15u64)
+        let k: u64 = 0u64
+        while k < 15u64 {
+            codes.push(((k.to_u32() * 7u32 + 1u32) & mask))
+            k += 1u64
+        }
+        w.add_field_simple_codes(p, -50.0f32, -1i16, 0i16, bpv, BITMAP_NONE, [], codes.view_of())?
+        bi += 1u64
+    }
+    let raw: Vec<u8> = w.finish()?
+
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let bi2: u64 = 0u64
+    while bi2 < 7u64 {
+        let .Some(sub) = it.next()? else { assert false; return }
+        let decoded: Vec<f32> = sub.decode_values()?
+        assert decoded.len() == 15u64
+        let bpv: u8 = bpvs[bi2]
+        let mask: u32 = (1u32 << bpv.to_u32()) - 1u32
+        let k: u64 = 0u64
+        while k < 15u64 {
+            let code: u32 = (k.to_u32() * 7u32 + 1u32) & mask
+            let expected: f32 = -50.0f32 + code.to_f32() * 0.5f32
+            assert decoded[k].to_bits() == expected.to_bits()
+            k += 1u64
+        }
+        bi2 += 1u64
+    }
+    assert it.next()? is .None
+}
+
+test "template_5_3_spatial_differencing_with_missing_values_and_bitmap" {
+    // 2nd-order spatial differencing with missing value (Missing1) in the middle AND a Section 6 bitmap!
+    // Total grid points = 6; bitmap = 0b10111100 (5 encoded points: idx 0, 2, 3, 4, 5; idx 1 is bitmap NaN).
+    // Encoded values (5): [Normal(first0=100), Normal(first1=99), Missing1, Normal(diff=2 -> 2+2*99-100=100), Normal(diff=-3 -> -3+2*100-99=98)]
+    // With z_min = -3 (0x83), shifted values: [3, 3, 7(miss1 for 3-bit width!), 5, 0]
+    let bw: BitWriter = BitWriter.new()
+    bw.write_bits(3u32, 3u32)
+    bw.write_bits(3u32, 3u32)
+    bw.write_bits(7u32, 3u32) // Missing1 (all 1s in 3 bits)
+    bw.write_bits(5u32, 3u32) // 5 + (-3) = +2
+    bw.write_bits(0u32, 3u32) // 0 + (-3) = -3
+    let packed: Vec<u8> = bw.finish()
+
+    let s7: std.bytes.Bytes = std.bytes.Bytes.new()
+    s7.push_byte(100u8)  // first0
+    s7.push_byte(99u8)   // first1
+    s7.push_byte(0x83u8) // z_min = -3
+    s7.push_bytes(packed.view_of())
+
+    let s5: Vec<u8> = build_sec5_complex(
+        5u32, DATA_TEMPLATE_COMPLEX_SPATIAL, 0.0f32, 0u8, 1u8, // mvm = 1
+        1u32, 3u8, 0u8, 0u32, 1u8, 5u32, 0u8,
+        2u8, 1u8, // 2nd-order, 1 octet extra descriptors
+    )
+    let raw: Vec<u8> = build_raw_grib2_s567(6u32, s5.view_of(), [0u8, 0b1011_1100u8], s7.view_of())
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = it.next()? else { assert false; return }
+    let out: [f32; 6] = [0.0f32; 6]
+    assert decode_values_into(sub, mut out)? == 6u64
+    assert out[0u64] == 100.0f32
+    assert out[1u64].is_nan() // bitmap masked
+    assert out[2u64] == 99.0f32
+    assert out[3u64].is_nan() // Missing1 (does not disturb prev1/prev2!)
+    assert out[4u64] == 100.0f32
+    assert out[5u64] == 98.0f32
+}
+
+test "decoder_error_paths_buffer_too_small_and_unsupported_templates" {
+    // BufferTooSmall
+    let s5: [u8; 16] = [
+        0u8, 0u8, 0u8, 4u8, 0u8, 0u8,
+        0x42u8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8,
+    ]
+    let raw: Vec<u8> = build_raw_grib2_s567(4u32, s5, [0xFFu8], [1u8, 2u8, 3u8, 4u8])
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = it.next()? else { assert false; return }
+    let tiny: [f32; 2] = [0.0f32; 2]
+    let got_small: bool = false
+    let _ = decode_values_into(sub, mut tiny) catch {
+        Grib2Error.BufferTooSmall { needed: 4u64, provided: 2u64 } => { got_small = true; 0u64 },
+        _ => { assert false; 0u64 },
+    }
+    assert got_small
+
+    // UnsupportedDataTemplate (Template 5.40 JPEG2000)
+    let s5_u: [u8; 6] = [0u8, 0u8, 0u8, 4u8, 0u8, 40u8]
+    let raw_u: Vec<u8> = build_raw_grib2_s567(4u32, s5_u, [0xFFu8], [0u8])
+    let it_u: Grib2StreamIter = Grib2StreamIter.new(raw_u.view_of())
+    let .Some(sub_u) = it_u.next()? else { assert false; return }
+    let ok_buf: [f32; 4] = [0.0f32; 4]
+    let got_unsup: bool = false
+    let _ = decode_values_into(sub_u, mut ok_buf) catch {
+        Grib2Error.UnsupportedDataTemplate { template: 40u16 } => { got_unsup = true; 0u64 },
+        _ => { assert false; 0u64 },
+    }
+    assert got_unsup
+
+    // UnsupportedFloatPrecision (Template 5.4, precision = 3 -> 128-bit)
+    let s5_f: [u8; 7] = [0u8, 0u8, 0u8, 1u8, 0u8, 4u8, 3u8]
+    let raw_f: Vec<u8> = build_raw_grib2_s567(1u32, s5_f, [0xFFu8], [0u8; 16])
+    let it_f: Grib2StreamIter = Grib2StreamIter.new(raw_f.view_of())
+    let .Some(sub_f) = it_f.next()? else { assert false; return }
+    let got_prec: bool = false
+    let _ = decode_values_into(sub_f, mut ok_buf) catch {
+        Grib2Error.UnsupportedFloatPrecision { precision: 3u8 } => { got_prec = true; 0u64 },
+        _ => { assert false; 0u64 },
+    }
+    assert got_prec
+}

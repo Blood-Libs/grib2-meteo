@@ -1,0 +1,126 @@
+# `grib2_meteo` — Pure Blood Zero-Alloc WMO FM 92 GRIB Edition 2 (GRIB2) Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/grib2-meteo@v0.1.0 --name grib2_meteo` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation binary codec for **WMO FM 92 GRIB Edition 2 (GRIB2)** meteorological
+and oceanographic forecast grid files (NOAA GFS, ECMWF IFS, JMA MSM/GSM, CMC RDPA, DWD ICON) in
+pure **Blood `v0.0.26`**, inspired by `noritada/grib-rs` (`grib 0.21.2`).
+
+Supported GRIB2 features:
+
+- **Full Sections 0–8 Zero-Alloc Framing (`sections.blood`):**
+  - **Section 0 (Indicator, 16 B):** `"GRIB"` magic, Code Table 0.0 `Discipline` (`Meteorological=0`, `Hydrological=1`, `LandSurface=2`, `Space=3`, `SpaceWeather=4`, `Oceanographic=10`, `Other`), `edition == 2`, big-endian 64-bit `total_length`.
+  - **Section 1 (Identification):** originating centre/subcentre, master/local table versions, reference time significance, `GribDateTime`, production status, processed data type, and optional template payload.
+  - **Section 2 (Local Use, optional)** & **Section 8 (End Marker, `"7777"` 4 B)**.
+  - **Section 3 (Grid Definition):** `num_data_points`, `EarthShape` (Code Table 3.2 `radii()`), `ScanningMode` (Flag Table 3.4), WMO sign-magnitude integers (`sign_bit = 0x80000000`), and Templates **`3.0` (Latitude/Longitude)**, **`3.10` (Mercator)**, **`3.20` (Polar Stereographic)**, **`3.30` (Lambert Conformal Conic)**, and **`3.40` (Gaussian Lat/Lon)**.
+  - **Section 4 (Product Definition):** Templates **`4.0`** (Analysis/Forecast), **`4.1`** (Individual Ensemble), **`4.8`** (Statistical Time Interval with zero-alloc `StatisticalProcessIter`), and **`4.9`** (Probability + Statistical), plus `FixedSurface` physical scaling.
+  - **Section 5 (Data Representation):** Templates **`5.0`** (Simple Packing with WMO sign-magnitude `E`/`D`), **`5.2`** (Complex Packing), **`5.3`** (Complex Packing + 1st/2nd-order Spatial Differencing), and **`5.4`** (IEEE 32/64-bit Floating Point).
+  - **Section 6 (Bit-Map):** Code Table 6.0 indicators `0` (present), `254` (reuse previous bit-map within the same message), and `255` (no bit-map), with O(1) `BitmapView.is_present(index)` and popcount validation.
+  - **Multi-Message & Multi-Submessage Streaming:** `@derive(Copy)` `Grib2MessageIter`, `SubMessageIter`, and flat `Grib2StreamIter` handling repeated Sections `2/3/4/5/6/7` within a single message with **0 heap allocations**.
+- **Zero-Alloc Geographic Coordinate Iterators (`grid.blood`):**
+  - `@derive(Copy)` `GridCoordIter` yielding `(lat_deg, lon_deg)` across all 5 grid templates (`3.0` Lat/Lon, `3.10` spherical/ellipsoidal Mercator, `3.20` spherical/ellipsoidal North/South Polar Stereographic, `3.30` spherical/ellipsoidal tangent/secant Lambert Conformal, and `3.40` Gaussian via on-the-fly Legendre polynomial Newton-Raphson solver with row caching).
+- **Zero-Alloc Fast Value Unpacker (`decoder.blood`):**
+  - 64-bit MSB-aligned big-endian `BitReader` (`1..=32` bits) plus specialized unrolled fast paths for `bits_per_value = 0, 8, 10, 12, 16`.
+  - `decode_values_into(sub, mut out: [f32]) -> u64` unpacks **Template 5.0**, **Template 5.2**, **Template 5.3**, and **Template 5.4** directly into caller memory with **0 heap allocations** (`NaN` for masked/missing points), plus `decode_ieee_f64_into` for full `f64` precision.
+- **WMO-Compliant GRIB2 Writer (`writer.blood`):**
+  - `Grib2Writer` over `std.bytes.Bytes` emitting valid single- and multi-submessage GRIB2 files (Sections 0–8, all 5 Grid templates, Product templates `4.0`/`4.1`/`4.8`, Simple Packing `5.0` & IEEE `5.4`, automatic or explicit Section 6 bitmaps including `254` reuse, patched 64-bit `total_length`, and `"7777"` terminator) — 100% readable by `grib 0.21.2`.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero disk/network I/O — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation reads & decodes:** `Grib2MessageIter`, `SubMessageIter`, `Grib2StreamIter`, `GridCoordIter`, and `decode_values_into` (`5.0`, `5.2`, `5.3`, `5.4`) perform **0 heap allocations** — proven by `@budget(max_heap_allocs: 0)` unit tests and across the full 225.10 KiB / 140,544-point benchmark fixture in the Blood BIR VM.
+- **Overflow-safe & fuzz-hardened:** Checked `u64` arithmetic and eager group/bitmap length validation ensure zero traps on arbitrary or corrupted bytes.
+
+## Installation
+
+Add `grib2_meteo` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_weather_pipeline"
+    src: "."
+    deps: [
+        Dep { name: "grib2_meteo", git: "https://github.com/Blood-Libs/grib2-meteo", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc Multi-Message & Multi-Submessage Decoding
+
+```blood
+let scratch: [f32; 8192] = [0.0f32; 8192]
+let it: grib2_meteo.Grib2StreamIter = grib2_meteo.Grib2StreamIter.new(grib2_bytes)
+loop {
+    let .Some(sub) = it.next()? else { break }
+    let n: u64 = grib2_meteo.decode_values_into(sub, mut scratch)?
+    let cat: Option<u8> = sub.section4.parameter_category()
+    let num: Option<u8> = sub.section4.parameter_number()
+    let _ = (n, cat, num, scratch[0u64])
+}
+```
+
+### Zero-Alloc Grid Coordinate Iteration
+
+```blood
+let cit: grib2_meteo.GridCoordIter = sub.coords()?
+loop {
+    let .Some((lat_deg, lon_deg)) = cit.next()? else { break }
+    let _ = (lat_deg, lon_deg)
+}
+```
+
+### Writing WMO-Compliant GRIB2 Messages
+
+```blood
+let dt: grib2_meteo.GribDateTime = grib2_meteo.GribDateTime {
+    year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8,
+}
+let grid: grib2_meteo.LatLonGrid = grib2_meteo.LatLonGrid.regular(
+    80u32, 60u32, 50_000_000i32, 230_000_000i32, 20_500_000i32, 269_500_000i32,
+    500_000u32, 500_000u32, 0x00u8,
+)
+let prod: grib2_meteo.ProductCommon = grib2_meteo.ProductCommon.forecast(
+    0u8, 0u8, grib2_meteo.TIME_UNIT_HOUR, 6i32, grib2_meteo.FixedSurface.new(103u8, 0i8, 2i32),
+)
+let w: grib2_meteo.Grib2Writer = grib2_meteo.Grib2Writer.new(
+    .Meteorological, grib2_meteo.Section1Config.noaa_gfs(dt),
+)
+w.set_grid_latlon(grid)?
+w.add_field_simple(prod, 220.0f32, -4i16, 0i16, 16u8, temp_values)?
+let grib2_bytes: Vec<u8> = w.finish()?
+```
+
+## Module Overview
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-alloc `@derive(Copy, Eq, Show)` `Grib2Error` taxonomy, WMO sign-magnitude codecs (`i8`/`i16`/`i24`/`i32`), checked `u64` math, exact `pow2_f32` / `inv_pow10_f32` |
+| `sections.blood` | Sections 0–8 zero-copy views (`Section0`..`Section7`), Grid Templates `3.0`/`3.10`/`3.20`/`3.30`/`3.40`, Product Templates `4.0`/`4.1`/`4.8`/`4.9`, Data Templates `5.0`/`5.2`/`5.3`/`5.4`, O(1) `BitmapView`, `Grib2MessageIter`, `SubMessageIter`, `Grib2StreamIter` |
+| `grid.blood` | Zero-alloc `@derive(Copy)` `GridIndexIter`, `LatLonCoordIter`, `MercatorCoordIter`, `PolarStereographicCoordIter`, `LambertConformalCoordIter`, `GaussianCoordIter` (Legendre Newton-Raphson), and unified `GridCoordIter` |
+| `decoder.blood` | Fast 64-bit big-endian `BitReader`, specialized 0/8/10/12/16-bit & general 1..32-bit `Template 5.0`, zero-alloc `Template 5.2`/`5.3` complex + spatial differencing, `Template 5.4` IEEE 32/64-bit (`decode_values_into`, `decode_ieee_f64_into`) |
+| `writer.blood` | `BitWriter` and WMO-compliant multi-message / multi-submessage `Grib2Writer` over `std.bytes.Bytes` |
+| `sections_tests.blood` | Unit tests for WMO sign-magnitude, all 9 sections, all 5 grids vs pygrib/ecCodes reference points, all 4 product templates, bitmaps (`0`/`254`/`255`), multi-submessage, and error handling |
+| `decoder_writer_tests.blood` | Unit tests for `BitReader`/`BitWriter` (`1..=32` bits), Simple/Complex/Spatial-Differencing/IEEE decoding, negative `E`/`D`, missing values, and writer round-trips |
+| `property_tests.blood` | `@budget(max_heap_allocs: 0)` proofs across all decoders & grids, `std.Tape` property round-trips, and zero-trap fuzzing |
+
+## Feature Parity vs Upstream (`noritada/grib-rs` `0.21.2`)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Sections 0–8 Multi-Message & Multi-Submessage Streaming | Full | Zero-alloc `@derive(Copy)` views (`grib 0.21.2` allocates `Box<[SectionInfo]>` & copies section payloads into `Box<[u8]>`) |
+| Grid Templates `3.0`, `3.10`, `3.20`, `3.30`, `3.40` + `(lat, lon)` Iterators | Full | Zero-alloc on-the-fly spherical/ellipsoidal projections & Gaussian Legendre roots verified against `grib-rs` / pygrib / ecCodes |
+| Product Templates `4.0`, `4.1`, `4.8`, `4.9` + Fixed Surfaces | Full | Zero-alloc `StatisticalProcessIter` for Template `4.8`/`4.9` |
+| Simple Packing (`Template 5.0`, `0..=32` bits, negative `E`/`D`) | Full | Zero-alloc into `mut [f32]` with specialized fast paths for `0`/`8`/`10`/`12`/`16` bits |
+| Complex Packing (`5.2`) & 1st/2nd-Order Spatial Differencing (`5.3`) | Full | Zero-alloc eager validation & streaming decode into `mut [f32]`; missing value management `0..=2` |
+| IEEE Floating Point (`Template 5.4`, 32-bit & 64-bit) | Beyond upstream | `grib 0.21.2` parses `5.4` metadata only; `grib2_meteo` decodes & writes IEEE 32-bit and 64-bit with bitmaps |
+| Section 6 Bit-Map `254` (Reuse Previous Bit-Map) | Beyond upstream | `grib 0.21.2` decoder accepts only `0` and `255`; `grib2_meteo` resolves `254` seamlessly inside `SubMessageIter` |
+| WMO GRIB2 Writer (`Grib2Writer`) | Full | Emits multi-message / multi-submessage GRIB2 files (`5.0` & `5.4`, all 5 grids, `4.0`/`4.1`/`4.8`, optional bitmaps) |
+
+## License
+
+Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions.

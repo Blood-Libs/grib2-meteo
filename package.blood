@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary codec for WMO FM 92 GRIB Edition 2 (GRIB2)
+/// meteorological and weather forecast grid files: full framing of Sections 0–8,
+/// multi-message and multi-submessage iterators, WMO sign-magnitude integers,
+/// Grid Templates 3.0/3.10/3.20/3.30/3.40 with zero-alloc `(lat, lon)` coordinate
+/// iterators, Product Templates 4.0/4.1/4.8/4.9, Data Representation Templates
+/// 5.0 (Simple Packing), 5.2/5.3 (Complex Packing & 1st/2nd-order Spatial Differencing),
+/// 5.4 (IEEE 32/64-bit), Section 6 bitmaps (including 254 reuse), ultra-fast
+/// zero-allocation `decode_values_into`, and WMO-compliant `Grib2Writer`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "grib2_meteo"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

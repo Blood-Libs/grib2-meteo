@@ -1,0 +1,1671 @@
+/// Zero-allocation WMO FM 92 GRIB Edition 2 (GRIB2) framing and Sections 0–8 parser.
+///
+/// Supports multi-message GRIB2 files (`Grib2MessageIter`) and multi-submessage GRIB2
+/// messages repeating Sections 2/3/4/5/6/7 (`SubMessageIter`, `Grib2StreamIter`) with
+/// zero heap allocations (`@derive(Copy)` views borrowing slices directly from `[u8]`).
+namespace grib2_meteo
+
+// ---------------------------------------------------------------------------
+// Framing & Code Table Constants
+// ---------------------------------------------------------------------------
+
+/// 4-byte Section 0 magic identifier `"GRIB"`.
+pub const GRIB_MAGIC: [u8; 4] = [0x47u8, 0x52u8, 0x49u8, 0x42u8]
+/// 4-byte Section 8 end marker `"7777"`.
+pub const GRIB_END_MAGIC: [u8; 4] = [0x37u8, 0x37u8, 0x37u8, 0x37u8]
+
+pub const SECTION0_LEN: u64 = 16u64
+pub const SECTION_HEADER_LEN: u64 = 5u64
+pub const SECTION8_LEN: u64 = 4u64
+pub const MIN_MESSAGE_LEN: u64 = 20u64
+
+// Code Table 0.0 — Discipline
+pub const DISCIPLINE_METEOROLOGICAL: u8 = 0u8
+pub const DISCIPLINE_HYDROLOGICAL: u8 = 1u8
+pub const DISCIPLINE_LAND_SURFACE: u8 = 2u8
+pub const DISCIPLINE_SPACE: u8 = 3u8
+pub const DISCIPLINE_SPACE_WEATHER: u8 = 4u8
+pub const DISCIPLINE_OCEANOGRAPHIC: u8 = 10u8
+
+// Code Table 3.1 — Grid Definition Templates
+pub const GRID_TEMPLATE_LATLON: u16 = 0u16
+pub const GRID_TEMPLATE_MERCATOR: u16 = 10u16
+pub const GRID_TEMPLATE_POLAR_STEREOGRAPHIC: u16 = 20u16
+pub const GRID_TEMPLATE_LAMBERT_CONFORMAL: u16 = 30u16
+pub const GRID_TEMPLATE_GAUSSIAN: u16 = 40u16
+
+// Code Table 4.0 — Product Definition Templates
+pub const PROD_TEMPLATE_ANALYSIS: u16 = 0u16
+pub const PROD_TEMPLATE_ENSEMBLE: u16 = 1u16
+pub const PROD_TEMPLATE_STATISTICAL: u16 = 8u16
+pub const PROD_TEMPLATE_PROBABILITY_STAT: u16 = 9u16
+
+// Code Table 4.4 — Indicator of Unit of Time Range
+pub const TIME_UNIT_MINUTE: u8 = 0u8
+pub const TIME_UNIT_HOUR: u8 = 1u8
+pub const TIME_UNIT_DAY: u8 = 2u8
+pub const TIME_UNIT_MONTH: u8 = 3u8
+pub const TIME_UNIT_YEAR: u8 = 4u8
+pub const TIME_UNIT_3HOURS: u8 = 10u8
+pub const TIME_UNIT_6HOURS: u8 = 11u8
+pub const TIME_UNIT_12HOURS: u8 = 12u8
+pub const TIME_UNIT_SECOND: u8 = 13u8
+
+// Code Table 5.0 — Data Representation Templates
+pub const DATA_TEMPLATE_SIMPLE: u16 = 0u16
+pub const DATA_TEMPLATE_COMPLEX: u16 = 2u16
+pub const DATA_TEMPLATE_COMPLEX_SPATIAL: u16 = 3u16
+pub const DATA_TEMPLATE_IEEE: u16 = 4u16
+
+// Code Table 5.7 — Precision of Floating-Point Numbers (Template 5.4)
+pub const IEEE_PRECISION_F32: u8 = 1u8
+pub const IEEE_PRECISION_F64: u8 = 2u8
+
+// Code Table 6.0 — Bit-Map Indicator
+pub const BITMAP_PRESENT: u8 = 0u8
+pub const BITMAP_REUSE_PREVIOUS: u8 = 254u8
+pub const BITMAP_NONE: u8 = 255u8
+
+// ---------------------------------------------------------------------------
+// Section 0 — Indicator Section (16 bytes)
+// ---------------------------------------------------------------------------
+
+/// WMO Code Table 0.0 discipline classification.
+@derive(Copy, Eq, Show)
+pub enum Discipline {
+    Meteorological
+    Hydrological
+    LandSurface
+    Space
+    SpaceWeather
+    Oceanographic
+    Other { pub code: u8 }
+}
+
+@inline(always)
+pub fn Discipline.from_raw(code: u8) -> Discipline {
+    if code == DISCIPLINE_METEOROLOGICAL {
+        .Meteorological
+    } else if code == DISCIPLINE_HYDROLOGICAL {
+        .Hydrological
+    } else if code == DISCIPLINE_LAND_SURFACE {
+        .LandSurface
+    } else if code == DISCIPLINE_SPACE {
+        .Space
+    } else if code == DISCIPLINE_SPACE_WEATHER {
+        .SpaceWeather
+    } else if code == DISCIPLINE_OCEANOGRAPHIC {
+        .Oceanographic
+    } else {
+        .Other { code }
+    }
+}
+
+@inline(always)
+pub fn Discipline.to_raw(d: Discipline) -> u8 {
+    match d {
+        .Meteorological => DISCIPLINE_METEOROLOGICAL,
+        .Hydrological => DISCIPLINE_HYDROLOGICAL,
+        .LandSurface => DISCIPLINE_LAND_SURFACE,
+        .Space => DISCIPLINE_SPACE,
+        .SpaceWeather => DISCIPLINE_SPACE_WEATHER,
+        .Oceanographic => DISCIPLINE_OCEANOGRAPHIC,
+        .Other { code } => code,
+    }
+}
+
+/// Parsed Section 0 (Indicator Section, 16 bytes).
+@derive(Copy, Eq, Show)
+pub struct Section0 {
+    pub discipline: Discipline
+    pub discipline_raw: u8
+    pub edition: u8
+    pub total_length: u64
+}
+
+/// Parse and validate a 16-byte GRIB2 Section 0 from `data[0..16]`.
+@inline
+pub fn Section0.parse(data: [u8]) -> Section0 fails { Grib2Error } {
+    if data.len() < SECTION0_LEN {
+        fail .Truncated { needed: SECTION0_LEN, available: data.len() }
+    }
+    if data[0u64] != GRIB_MAGIC[0u64]
+        || data[1u64] != GRIB_MAGIC[1u64]
+        || data[2u64] != GRIB_MAGIC[2u64]
+        || data[3u64] != GRIB_MAGIC[3u64]
+    {
+        fail .InvalidMagic
+    }
+    let discipline_raw: u8 = data[6u64]
+    let edition: u8 = data[7u64]
+    if edition != 2u8 {
+        fail .UnsupportedEdition { edition }
+    }
+    let total_length: u64 = std.bytes.load_u64_be(data, 8u64)
+    if total_length < MIN_MESSAGE_LEN || total_length > data.len() {
+        fail .InvalidMessageLength { declared: total_length, available: data.len() }
+    }
+    Section0 {
+        discipline: Discipline.from_raw(discipline_raw),
+        discipline_raw,
+        edition,
+        total_length,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 1 — Identification Section
+// ---------------------------------------------------------------------------
+
+/// Reference / statistical date and time (`YYYY-MM-DD HH:MM:SS`).
+@derive(Copy, Eq, Show)
+pub struct GribDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+@inline(always)
+pub fn GribDateTime.parse(data: [u8], at: u64) -> GribDateTime fails { Grib2Error } {
+    if at > data.len() || 7u64 > data.len() - at {
+        fail .Truncated { needed: 7u64, available: if at <= data.len() { data.len() - at } else { 0u64 } }
+    }
+    GribDateTime {
+        year: std.bytes.load_u16_be(data, at),
+        month: data[at + 2u64],
+        day: data[at + 3u64],
+        hour: data[at + 4u64],
+        minute: data[at + 5u64],
+        second: data[at + 6u64],
+    }
+}
+
+/// Parsed Section 1 (Identification Section).
+@derive(Copy, Eq)
+pub struct Section1 {
+    pub originating_center: u16
+    pub subcenter: u16
+    pub master_tables_version: u8
+    pub local_tables_version: u8
+    pub significance_of_ref_time: u8
+    pub ref_time: GribDateTime
+    pub production_status: u8
+    pub data_type: u8
+    pub optional_payload: [u8]
+}
+
+/// Parse Section 1 from its section body slice (bytes after the 5-byte section header).
+@inline
+pub fn Section1.parse_body(body: [u8]) -> Section1 from { body } fails { Grib2Error } {
+    if body.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: body.len() }
+    }
+    Section1 {
+        originating_center: std.bytes.load_u16_be(body, 0u64),
+        subcenter: std.bytes.load_u16_be(body, 2u64),
+        master_tables_version: body[4u64],
+        local_tables_version: body[5u64],
+        significance_of_ref_time: body[6u64],
+        ref_time: GribDateTime {
+            year: std.bytes.load_u16_be(body, 7u64),
+            month: body[9u64],
+            day: body[10u64],
+            hour: body[11u64],
+            minute: body[12u64],
+            second: body[13u64],
+        },
+        production_status: body[14u64],
+        data_type: body[15u64],
+        optional_payload: body[16u64..body.len()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 2 — Local Use Section (optional)
+// ---------------------------------------------------------------------------
+
+/// Parsed Section 2 (Local Use Section).
+@derive(Copy, Eq)
+pub struct Section2 {
+    pub payload: [u8]
+}
+
+// ---------------------------------------------------------------------------
+// Section 3 — Grid Definition Section
+// ---------------------------------------------------------------------------
+
+/// WMO Code Table 3.2 shape of the Earth parameters (16 bytes in templates 3.0–3.40).
+@derive(Copy, Eq, Show)
+pub struct EarthShape {
+    pub shape: u8
+    pub spherical_radius_scale: u8
+    pub spherical_radius_value: u32
+    pub major_axis_scale: u8
+    pub major_axis_value: u32
+    pub minor_axis_scale: u8
+    pub minor_axis_value: u32
+}
+
+@inline(always)
+pub fn EarthShape.sphere_wmo_default() -> EarthShape {
+    // Code 6: spherical Earth radius = 6,371,229.0 m (NOAA GFS / WMO modern default)
+    EarthShape {
+        shape: 6u8,
+        spherical_radius_scale: 0u8,
+        spherical_radius_value: 0u32,
+        major_axis_scale: 0u8,
+        major_axis_value: 0u32,
+        minor_axis_scale: 0u8,
+        minor_axis_value: 0u32,
+    }
+}
+
+@inline(always)
+pub fn EarthShape.parse(tpl: [u8]) -> EarthShape fails { Grib2Error } {
+    if tpl.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: tpl.len() }
+    }
+    EarthShape {
+        shape: tpl[0u64],
+        spherical_radius_scale: tpl[1u64],
+        spherical_radius_value: std.bytes.load_u32_be(tpl, 2u64),
+        major_axis_scale: tpl[6u64],
+        major_axis_value: std.bytes.load_u32_be(tpl, 7u64),
+        minor_axis_scale: tpl[11u64],
+        minor_axis_value: std.bytes.load_u32_be(tpl, 12u64),
+    }
+}
+
+/// Resolve Earth `(semi_major_m, semi_minor_m)` in meters per WMO Code Table 3.2.
+pub fn EarthShape.radii(e: EarthShape) -> Option<(f64, f64)> {
+    if e.shape == 0u8 {
+        .Some((6367470.0f64, 6367470.0f64))
+    } else if e.shape == 1u8 {
+        let r: f64 = e.spherical_radius_value.to_f64() * pow10_f64(-(e.spherical_radius_scale.to_i32()))
+        .Some((r, r))
+    } else if e.shape == 2u8 {
+        .Some((6378160.0f64, 6356775.0f64))
+    } else if e.shape == 3u8 {
+        let maj: f64 = e.major_axis_value.to_f64() * pow10_f64(-(e.major_axis_scale.to_i32())) * 1000.0f64
+        let min: f64 = e.minor_axis_value.to_f64() * pow10_f64(-(e.minor_axis_scale.to_i32())) * 1000.0f64
+        .Some((maj, min))
+    } else if e.shape == 4u8 {
+        .Some((6378137.0f64, 6356752.314f64))
+    } else if e.shape == 5u8 {
+        .Some((6378137.0f64, 6356752.3142f64))
+    } else if e.shape == 6u8 {
+        .Some((6371229.0f64, 6371229.0f64))
+    } else if e.shape == 7u8 {
+        let maj: f64 = e.major_axis_value.to_f64() * pow10_f64(-(e.major_axis_scale.to_i32()))
+        let min: f64 = e.minor_axis_value.to_f64() * pow10_f64(-(e.minor_axis_scale.to_i32()))
+        .Some((maj, min))
+    } else if e.shape == 8u8 {
+        .Some((6371200.0f64, 6371200.0f64))
+    } else {
+        .None
+    }
+}
+
+/// WMO Flag Table 3.4 scanning mode bitmask.
+@derive(Copy, Eq, Show)
+pub struct ScanningMode {
+    pub raw: u8
+}
+
+@inline(always)
+pub fn ScanningMode.scans_positively_i(m: ScanningMode) -> bool {
+    (m.raw & 0x80u8) == 0u8
+}
+
+@inline(always)
+pub fn ScanningMode.scans_positively_j(m: ScanningMode) -> bool {
+    (m.raw & 0x40u8) != 0u8
+}
+
+@inline(always)
+pub fn ScanningMode.is_consecutive_i(m: ScanningMode) -> bool {
+    (m.raw & 0x20u8) == 0u8
+}
+
+@inline(always)
+pub fn ScanningMode.scans_alternating_rows(m: ScanningMode) -> bool {
+    (m.raw & 0x10u8) != 0u8
+}
+
+@inline(always)
+pub fn ScanningMode.has_unsupported_flags(m: ScanningMode) -> bool {
+    (m.raw & 0x0Fu8) != 0u8
+}
+
+/// Template 3.0 — Latitude/Longitude (Equidistant Cylindrical / Plate Carrée).
+@derive(Copy, Eq, Show)
+pub struct LatLonGrid {
+    pub earth: EarthShape
+    pub ni: u32
+    pub nj: u32
+    pub basic_angle: u32
+    pub subdivisions: u32
+    pub first_lat: i32
+    pub first_lon: i32
+    pub resolution_flags: u8
+    pub last_lat: i32
+    pub last_lon: i32
+    pub di: u32
+    pub dj: u32
+    pub scanning_mode: ScanningMode
+}
+
+@inline(always)
+pub fn LatLonGrid.angle_unit(g: LatLonGrid) -> f64 {
+    if g.basic_angle == 0u32 || g.subdivisions == 0u32 || g.subdivisions == 0xFFFF_FFFFu32 {
+        1.0e-6f64
+    } else {
+        g.basic_angle.to_f64() / g.subdivisions.to_f64()
+    }
+}
+
+/// Template 3.10 — Mercator projection.
+@derive(Copy, Eq, Show)
+pub struct MercatorGrid {
+    pub earth: EarthShape
+    pub ni: u32
+    pub nj: u32
+    pub first_lat: i32
+    pub first_lon: i32
+    pub resolution_flags: u8
+    pub lad: i32
+    pub last_lat: i32
+    pub last_lon: i32
+    pub scanning_mode: ScanningMode
+    pub orientation: u32
+    pub di: u32
+    pub dj: u32
+}
+
+/// Template 3.20 — Polar Stereographic projection.
+@derive(Copy, Eq, Show)
+pub struct PolarStereographicGrid {
+    pub earth: EarthShape
+    pub ni: u32
+    pub nj: u32
+    pub first_lat: i32
+    pub first_lon: i32
+    pub resolution_flags: u8
+    pub lad: i32
+    pub lov: i32
+    pub dx: u32
+    pub dy: u32
+    pub projection_centre: u8
+    pub scanning_mode: ScanningMode
+}
+
+@inline(always)
+pub fn PolarStereographicGrid.is_north_pole(g: PolarStereographicGrid) -> bool {
+    (g.projection_centre & 0x80u8) == 0u8
+}
+
+/// Template 3.30 — Lambert Conformal Conic projection.
+@derive(Copy, Eq, Show)
+pub struct LambertConformalGrid {
+    pub earth: EarthShape
+    pub ni: u32
+    pub nj: u32
+    pub first_lat: i32
+    pub first_lon: i32
+    pub resolution_flags: u8
+    pub lad: i32
+    pub lov: i32
+    pub dx: u32
+    pub dy: u32
+    pub projection_centre: u8
+    pub scanning_mode: ScanningMode
+    pub latin1: i32
+    pub latin2: i32
+    pub south_pole_lat: i32
+    pub south_pole_lon: i32
+}
+
+/// Template 3.40 — Gaussian Latitude/Longitude grid.
+@derive(Copy, Eq, Show)
+pub struct GaussianGrid {
+    pub earth: EarthShape
+    pub ni: u32
+    pub nj: u32
+    pub basic_angle: u32
+    pub subdivisions: u32
+    pub first_lat: i32
+    pub first_lon: i32
+    pub resolution_flags: u8
+    pub last_lat: i32
+    pub last_lon: i32
+    pub di: u32
+    pub n: u32
+    pub scanning_mode: ScanningMode
+}
+
+@inline(always)
+pub fn GaussianGrid.angle_unit(g: GaussianGrid) -> f64 {
+    if g.basic_angle == 0u32 || g.subdivisions == 0u32 || g.subdivisions == 0xFFFF_FFFFu32 {
+        1.0e-6f64
+    } else {
+        g.basic_angle.to_f64() / g.subdivisions.to_f64()
+    }
+}
+
+/// Decoded Grid Definition Template (`3.0`, `3.10`, `3.20`, `3.30`, `3.40`, or raw `Other`).
+@derive(Copy, Eq)
+pub enum GridTemplate {
+    LatLon(LatLonGrid)
+    Mercator(MercatorGrid)
+    PolarStereographic(PolarStereographicGrid)
+    LambertConformal(LambertConformalGrid)
+    Gaussian(GaussianGrid)
+    Other { pub template_number: u16, pub raw: [u8] }
+}
+
+/// Parsed Section 3 (Grid Definition Section).
+@derive(Copy, Eq)
+pub struct Section3 {
+    pub source: u8
+    pub num_data_points: u32
+    pub num_point_list_octets: u8
+    pub point_list_interpretation: u8
+    pub grid_template_number: u16
+    pub template: GridTemplate
+    pub raw_template: [u8]
+}
+
+/// Parse Section 3 from its section body slice (after the 5-byte section header).
+pub fn Section3.parse_body(body: [u8]) -> Section3 from { body } fails { Grib2Error } {
+    if body.len() < 9u64 {
+        fail .Truncated { needed: 9u64, available: body.len() }
+    }
+    let source: u8 = body[0u64]
+    let num_data_points: u32 = std.bytes.load_u32_be(body, 1u64)
+    let num_point_list_octets: u8 = body[5u64]
+    let point_list_interpretation: u8 = body[6u64]
+    let grid_template_number: u16 = std.bytes.load_u16_be(body, 7u64)
+    let tpl: [u8] = body[9u64..body.len()]
+
+    let template: GridTemplate = if grid_template_number == GRID_TEMPLATE_LATLON {
+        if tpl.len() < 58u64 {
+            fail .Truncated { needed: 58u64, available: tpl.len() }
+        }
+        let earth: EarthShape = EarthShape.parse(tpl)?
+        .LatLon(LatLonGrid {
+            earth,
+            ni: std.bytes.load_u32_be(tpl, 16u64),
+            nj: std.bytes.load_u32_be(tpl, 20u64),
+            basic_angle: std.bytes.load_u32_be(tpl, 24u64),
+            subdivisions: std.bytes.load_u32_be(tpl, 28u64),
+            first_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 32u64)),
+            first_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 36u64)),
+            resolution_flags: tpl[40u64],
+            last_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 41u64)),
+            last_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 45u64)),
+            di: std.bytes.load_u32_be(tpl, 49u64),
+            dj: std.bytes.load_u32_be(tpl, 53u64),
+            scanning_mode: ScanningMode { raw: tpl[57u64] },
+        })
+    } else if grid_template_number == GRID_TEMPLATE_MERCATOR {
+        if tpl.len() < 58u64 {
+            fail .Truncated { needed: 58u64, available: tpl.len() }
+        }
+        let earth: EarthShape = EarthShape.parse(tpl)?
+        .Mercator(MercatorGrid {
+            earth,
+            ni: std.bytes.load_u32_be(tpl, 16u64),
+            nj: std.bytes.load_u32_be(tpl, 20u64),
+            first_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 24u64)),
+            first_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 28u64)),
+            resolution_flags: tpl[32u64],
+            lad: decode_grib_i32(std.bytes.load_u32_be(tpl, 33u64)),
+            last_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 37u64)),
+            last_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 41u64)),
+            scanning_mode: ScanningMode { raw: tpl[45u64] },
+            orientation: std.bytes.load_u32_be(tpl, 46u64),
+            di: std.bytes.load_u32_be(tpl, 50u64),
+            dj: std.bytes.load_u32_be(tpl, 54u64),
+        })
+    } else if grid_template_number == GRID_TEMPLATE_POLAR_STEREOGRAPHIC {
+        if tpl.len() < 51u64 {
+            fail .Truncated { needed: 51u64, available: tpl.len() }
+        }
+        let earth: EarthShape = EarthShape.parse(tpl)?
+        .PolarStereographic(PolarStereographicGrid {
+            earth,
+            ni: std.bytes.load_u32_be(tpl, 16u64),
+            nj: std.bytes.load_u32_be(tpl, 20u64),
+            first_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 24u64)),
+            first_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 28u64)),
+            resolution_flags: tpl[32u64],
+            lad: decode_grib_i32(std.bytes.load_u32_be(tpl, 33u64)),
+            lov: decode_grib_i32(std.bytes.load_u32_be(tpl, 37u64)),
+            dx: std.bytes.load_u32_be(tpl, 41u64),
+            dy: std.bytes.load_u32_be(tpl, 45u64),
+            projection_centre: tpl[49u64],
+            scanning_mode: ScanningMode { raw: tpl[50u64] },
+        })
+    } else if grid_template_number == GRID_TEMPLATE_LAMBERT_CONFORMAL {
+        if tpl.len() < 67u64 {
+            fail .Truncated { needed: 67u64, available: tpl.len() }
+        }
+        let earth: EarthShape = EarthShape.parse(tpl)?
+        .LambertConformal(LambertConformalGrid {
+            earth,
+            ni: std.bytes.load_u32_be(tpl, 16u64),
+            nj: std.bytes.load_u32_be(tpl, 20u64),
+            first_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 24u64)),
+            first_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 28u64)),
+            resolution_flags: tpl[32u64],
+            lad: decode_grib_i32(std.bytes.load_u32_be(tpl, 33u64)),
+            lov: decode_grib_i32(std.bytes.load_u32_be(tpl, 37u64)),
+            dx: std.bytes.load_u32_be(tpl, 41u64),
+            dy: std.bytes.load_u32_be(tpl, 45u64),
+            projection_centre: tpl[49u64],
+            scanning_mode: ScanningMode { raw: tpl[50u64] },
+            latin1: decode_grib_i32(std.bytes.load_u32_be(tpl, 51u64)),
+            latin2: decode_grib_i32(std.bytes.load_u32_be(tpl, 55u64)),
+            south_pole_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 59u64)),
+            south_pole_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 63u64)),
+        })
+    } else if grid_template_number == GRID_TEMPLATE_GAUSSIAN {
+        if tpl.len() < 58u64 {
+            fail .Truncated { needed: 58u64, available: tpl.len() }
+        }
+        let earth: EarthShape = EarthShape.parse(tpl)?
+        .Gaussian(GaussianGrid {
+            earth,
+            ni: std.bytes.load_u32_be(tpl, 16u64),
+            nj: std.bytes.load_u32_be(tpl, 20u64),
+            basic_angle: std.bytes.load_u32_be(tpl, 24u64),
+            subdivisions: std.bytes.load_u32_be(tpl, 28u64),
+            first_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 32u64)),
+            first_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 36u64)),
+            resolution_flags: tpl[40u64],
+            last_lat: decode_grib_i32(std.bytes.load_u32_be(tpl, 41u64)),
+            last_lon: decode_grib_i32(std.bytes.load_u32_be(tpl, 45u64)),
+            di: std.bytes.load_u32_be(tpl, 49u64),
+            n: std.bytes.load_u32_be(tpl, 53u64),
+            scanning_mode: ScanningMode { raw: tpl[57u64] },
+        })
+    } else {
+        .Other { template_number: grid_template_number, raw: tpl }
+    }
+
+    Section3 {
+        source,
+        num_data_points,
+        num_point_list_octets,
+        point_list_interpretation,
+        grid_template_number,
+        template,
+        raw_template: tpl,
+    }
+}
+
+/// Returns `(ni, nj)` grid dimensions for supported regular/projected templates.
+pub fn Section3.grid_shape(s3: Section3) -> Option<(u32, u32)> {
+    match s3.template {
+        .LatLon(g) => .Some((g.ni, g.nj)),
+        .Mercator(g) => .Some((g.ni, g.nj)),
+        .PolarStereographic(g) => .Some((g.ni, g.nj)),
+        .LambertConformal(g) => .Some((g.ni, g.nj)),
+        .Gaussian(g) => .Some((g.ni, g.nj)),
+        .Other { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 4 — Product Definition Section
+// ---------------------------------------------------------------------------
+
+/// Fixed surface descriptor (6 bytes: type `u8`, scale factor `i8` sm, scaled value `i32` sm).
+@derive(Copy, Eq, Show)
+pub struct FixedSurface {
+    pub surface_type: u8
+    pub scale_factor: i8
+    pub scaled_value: i32
+    pub is_missing: bool
+}
+
+@inline(always)
+pub fn FixedSurface.missing() -> FixedSurface {
+    FixedSurface {
+        surface_type: 255u8,
+        scale_factor: -127i8,
+        scaled_value: -2147483647i32,
+        is_missing: true,
+    }
+}
+
+@inline(always)
+pub fn FixedSurface.new(surface_type: u8, scale_factor: i8, scaled_value: i32) -> FixedSurface {
+    FixedSurface {
+        surface_type,
+        scale_factor,
+        scaled_value,
+        is_missing: surface_type == 255u8,
+    }
+}
+
+@inline(always)
+pub fn FixedSurface.parse(tpl: [u8], at: u64) -> FixedSurface {
+    let st: u8 = tpl[at]
+    let sf_raw: u8 = tpl[at + 1u64]
+    let sv_raw: u32 = std.bytes.load_u32_be(tpl, at + 2u64)
+    FixedSurface {
+        surface_type: st,
+        scale_factor: decode_grib_i8(sf_raw),
+        scaled_value: decode_grib_i32(sv_raw),
+        is_missing: st == 255u8 || sv_raw == 0xFFFF_FFFFu32,
+    }
+}
+
+/// Physical value `scaled_value * 10^(-scale_factor)`, or `.None` if missing.
+@inline
+pub fn FixedSurface.value(fs: FixedSurface) -> Option<f64> {
+    if fs.is_missing {
+        .None
+    } else {
+        .Some(fs.scaled_value.to_f64() * pow10_f64(-(fs.scale_factor.to_i32())))
+    }
+}
+
+/// Common 25-byte prefix shared by Product Templates `4.0`, `4.1`, `4.8`, and `4.9`.
+@derive(Copy, Eq, Show)
+pub struct ProductCommon {
+    pub parameter_category: u8
+    pub parameter_number: u8
+    pub generating_process_type: u8
+    pub background_process_id: u8
+    pub forecast_process_id: u8
+    pub cutoff_hours: u16
+    pub cutoff_minutes: u8
+    pub unit_of_time_range: u8
+    pub forecast_time: i32
+    pub first_fixed_surface: FixedSurface
+    pub second_fixed_surface: FixedSurface
+}
+
+@inline
+pub fn ProductCommon.parse(tpl: [u8]) -> ProductCommon fails { Grib2Error } {
+    if tpl.len() < 25u64 {
+        fail .Truncated { needed: 25u64, available: tpl.len() }
+    }
+    ProductCommon {
+        parameter_category: tpl[0u64],
+        parameter_number: tpl[1u64],
+        generating_process_type: tpl[2u64],
+        background_process_id: tpl[3u64],
+        forecast_process_id: tpl[4u64],
+        cutoff_hours: std.bytes.load_u16_be(tpl, 5u64),
+        cutoff_minutes: tpl[7u64],
+        unit_of_time_range: tpl[8u64],
+        forecast_time: decode_grib_i32(std.bytes.load_u32_be(tpl, 9u64)),
+        first_fixed_surface: FixedSurface.parse(tpl, 13u64),
+        second_fixed_surface: FixedSurface.parse(tpl, 19u64),
+    }
+}
+
+/// Ensemble forecast extension (Template `4.1`, 3 bytes).
+@derive(Copy, Eq, Show)
+pub struct EnsembleInfo {
+    pub ensemble_type: u8
+    pub perturbation_number: u8
+    pub num_forecasts: u8
+}
+
+/// Probability forecast extension (Template `4.9`, 13 bytes).
+@derive(Copy, Eq, Show)
+pub struct ProbabilityInfo {
+    pub probability_number: u8
+    pub total_probabilities: u8
+    pub probability_type: u8
+    pub lower_limit_scale: i8
+    pub lower_limit_value: i32
+    pub upper_limit_scale: i8
+    pub upper_limit_value: i32
+}
+
+/// One 12-byte time range specification inside Templates `4.8` / `4.9`.
+@derive(Copy, Eq, Show)
+pub struct StatisticalProcess {
+    pub statistical_process_type: u8
+    pub time_increment_type: u8
+    pub time_range_unit: u8
+    pub time_range_len: u32
+    pub time_increment_unit: u8
+    pub time_increment_len: u32
+}
+
+/// Zero-allocation iterator over `StatisticalProcess` entries in Templates `4.8` / `4.9`.
+@derive(Copy, Eq)
+pub struct StatisticalProcessIter {
+    pub bytes: [u8]
+    pub pos: u64
+    pub remaining: u8
+}
+
+@inline
+pub fn StatisticalProcessIter.next(mut it: StatisticalProcessIter) -> Option<StatisticalProcess> {
+    if it.remaining == 0u8 || it.pos + 12u64 > it.bytes.len() {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 12u64
+    it.remaining -= 1u8
+    .Some(StatisticalProcess {
+        statistical_process_type: it.bytes[at],
+        time_increment_type: it.bytes[at + 1u64],
+        time_range_unit: it.bytes[at + 2u64],
+        time_range_len: std.bytes.load_u32_be(it.bytes, at + 3u64),
+        time_increment_unit: it.bytes[at + 7u64],
+        time_increment_len: std.bytes.load_u32_be(it.bytes, at + 8u64),
+    })
+}
+
+/// Statistical time-interval extension (Templates `4.8` / `4.9`).
+@derive(Copy, Eq)
+pub struct StatisticalInfo {
+    pub end_of_interval: GribDateTime
+    pub num_time_ranges: u8
+    pub num_missing: u32
+    pub time_ranges_bytes: [u8]
+}
+
+@inline
+pub fn StatisticalInfo.processes(s: StatisticalInfo) -> StatisticalProcessIter from { s } {
+    StatisticalProcessIter {
+        bytes: s.time_ranges_bytes,
+        pos: 0u64,
+        remaining: s.num_time_ranges,
+    }
+}
+
+priv fn parse_statistical_info(tpl: [u8], at: u64) -> StatisticalInfo from { tpl } fails { Grib2Error } {
+    if at > tpl.len() || 12u64 > tpl.len() - at {
+        fail .Truncated { needed: 12u64, available: if at <= tpl.len() { tpl.len() - at } else { 0u64 } }
+    }
+    let end_of_interval: GribDateTime = GribDateTime.parse(tpl, at)?
+    let num_time_ranges: u8 = tpl[at + 7u64]
+    let num_missing: u32 = std.bytes.load_u32_be(tpl, at + 8u64)
+    let list_start: u64 = at + 12u64
+    let list_bytes: u64 = num_time_ranges.to_u64() * 12u64
+    if list_bytes > tpl.len() - list_start {
+        fail .Truncated { needed: list_bytes, available: tpl.len() - list_start }
+    }
+    StatisticalInfo {
+        end_of_interval,
+        num_time_ranges,
+        num_missing,
+        time_ranges_bytes: tpl[list_start..list_start + list_bytes],
+    }
+}
+
+/// Decoded Product Definition Template (`4.0`, `4.1`, `4.8`, `4.9`, or raw `Other`).
+@derive(Copy, Eq)
+pub enum ProductTemplate {
+    Analysis(ProductCommon)
+    Ensemble { pub common: ProductCommon, pub ensemble: EnsembleInfo }
+    Statistical { pub common: ProductCommon, pub stat: StatisticalInfo }
+    ProbabilityStatistical { pub common: ProductCommon, pub prob: ProbabilityInfo, pub stat: StatisticalInfo }
+    Other { pub template_number: u16, pub raw: [u8] }
+}
+
+/// Parsed Section 4 (Product Definition Section).
+@derive(Copy, Eq)
+pub struct Section4 {
+    pub num_coord_values: u16
+    pub product_template_number: u16
+    pub template: ProductTemplate
+    pub raw_payload: [u8]
+}
+
+/// Parse Section 4 from its section body slice (after the 5-byte section header).
+pub fn Section4.parse_body(body: [u8]) -> Section4 from { body } fails { Grib2Error } {
+    if body.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: body.len() }
+    }
+    let num_coord_values: u16 = std.bytes.load_u16_be(body, 0u64)
+    let product_template_number: u16 = std.bytes.load_u16_be(body, 2u64)
+    let tpl: [u8] = body[4u64..body.len()]
+
+    let template: ProductTemplate = if product_template_number == PROD_TEMPLATE_ANALYSIS {
+        let common: ProductCommon = ProductCommon.parse(tpl)?
+        .Analysis(common)
+    } else if product_template_number == PROD_TEMPLATE_ENSEMBLE {
+        if tpl.len() < 28u64 {
+            fail .Truncated { needed: 28u64, available: tpl.len() }
+        }
+        let common: ProductCommon = ProductCommon.parse(tpl)?
+        let ensemble: EnsembleInfo = EnsembleInfo {
+            ensemble_type: tpl[25u64],
+            perturbation_number: tpl[26u64],
+            num_forecasts: tpl[27u64],
+        }
+        .Ensemble { common, ensemble }
+    } else if product_template_number == PROD_TEMPLATE_STATISTICAL {
+        let common: ProductCommon = ProductCommon.parse(tpl)?
+        let stat: StatisticalInfo = parse_statistical_info(tpl, 25u64)?
+        .Statistical { common, stat }
+    } else if product_template_number == PROD_TEMPLATE_PROBABILITY_STAT {
+        if tpl.len() < 38u64 {
+            fail .Truncated { needed: 38u64, available: tpl.len() }
+        }
+        let common: ProductCommon = ProductCommon.parse(tpl)?
+        let prob: ProbabilityInfo = ProbabilityInfo {
+            probability_number: tpl[25u64],
+            total_probabilities: tpl[26u64],
+            probability_type: tpl[27u64],
+            lower_limit_scale: decode_grib_i8(tpl[28u64]),
+            lower_limit_value: decode_grib_i32(std.bytes.load_u32_be(tpl, 29u64)),
+            upper_limit_scale: decode_grib_i8(tpl[33u64]),
+            upper_limit_value: decode_grib_i32(std.bytes.load_u32_be(tpl, 34u64)),
+        }
+        let stat: StatisticalInfo = parse_statistical_info(tpl, 38u64)?
+        .ProbabilityStatistical { common, prob, stat }
+    } else {
+        .Other { template_number: product_template_number, raw: tpl }
+    }
+
+    Section4 {
+        num_coord_values,
+        product_template_number,
+        template,
+        raw_payload: body,
+    }
+}
+
+/// Extract common product header for templates `4.0`, `4.1`, `4.8`, `4.9`.
+@inline(always)
+pub fn Section4.common(s4: Section4) -> Option<ProductCommon> {
+    match s4.template {
+        .Analysis(c) => .Some(c),
+        .Ensemble { common, .. } => .Some(common),
+        .Statistical { common, .. } => .Some(common),
+        .ProbabilityStatistical { common, .. } => .Some(common),
+        .Other { .. } => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.parameter_category(s4: Section4) -> Option<u8> {
+    match s4.common() {
+        .Some(c) => .Some(c.parameter_category),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.parameter_number(s4: Section4) -> Option<u8> {
+    match s4.common() {
+        .Some(c) => .Some(c.parameter_number),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.forecast_time(s4: Section4) -> Option<i32> {
+    match s4.common() {
+        .Some(c) => .Some(c.forecast_time),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.unit_of_time_range(s4: Section4) -> Option<u8> {
+    match s4.common() {
+        .Some(c) => .Some(c.unit_of_time_range),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.first_fixed_surface(s4: Section4) -> Option<FixedSurface> {
+    match s4.common() {
+        .Some(c) => .Some(c.first_fixed_surface),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Section4.second_fixed_surface(s4: Section4) -> Option<FixedSurface> {
+    match s4.common() {
+        .Some(c) => .Some(c.second_fixed_surface),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 5 — Data Representation Section
+// ---------------------------------------------------------------------------
+
+/// Template 5.0 — Grid point data, Simple Packing (10 bytes).
+@derive(Copy, Eq, Show)
+pub struct SimplePackingParams {
+    pub reference_value_bits: u32
+    pub binary_scale_factor: i16
+    pub decimal_scale_factor: i16
+    pub bits_per_value: u8
+    pub original_field_type: u8
+}
+
+@inline(always)
+pub fn SimplePackingParams.reference_value(p: SimplePackingParams) -> f32 {
+    std.f32.from_bits(p.reference_value_bits)
+}
+
+@inline(always)
+pub fn SimplePackingParams.parse(tpl: [u8]) -> SimplePackingParams fails { Grib2Error } {
+    if tpl.len() < 10u64 {
+        fail .Truncated { needed: 10u64, available: tpl.len() }
+    }
+    SimplePackingParams {
+        reference_value_bits: std.bytes.load_u32_be(tpl, 0u64),
+        binary_scale_factor: decode_grib_i16(std.bytes.load_u16_be(tpl, 4u64)),
+        decimal_scale_factor: decode_grib_i16(std.bytes.load_u16_be(tpl, 6u64)),
+        bits_per_value: tpl[8u64],
+        original_field_type: tpl[9u64],
+    }
+}
+
+/// Template 5.2 — Grid point data, Complex Packing (36 bytes).
+@derive(Copy, Eq, Show)
+pub struct ComplexPackingParams {
+    pub simple: SimplePackingParams
+    pub group_splitting_method: u8
+    pub missing_value_management: u8
+    pub primary_missing_value: u32
+    pub secondary_missing_value: u32
+    pub num_groups: u32
+    pub group_width_ref: u8
+    pub num_group_width_bits: u8
+    pub group_len_ref: u32
+    pub group_len_inc: u8
+    pub group_len_last: u32
+    pub num_group_len_bits: u8
+}
+
+@inline
+pub fn ComplexPackingParams.parse(tpl: [u8]) -> ComplexPackingParams fails { Grib2Error } {
+    if tpl.len() < 36u64 {
+        fail .Truncated { needed: 36u64, available: tpl.len() }
+    }
+    let simple: SimplePackingParams = SimplePackingParams.parse(tpl)?
+    ComplexPackingParams {
+        simple,
+        group_splitting_method: tpl[10u64],
+        missing_value_management: tpl[11u64],
+        primary_missing_value: std.bytes.load_u32_be(tpl, 12u64),
+        secondary_missing_value: std.bytes.load_u32_be(tpl, 16u64),
+        num_groups: std.bytes.load_u32_be(tpl, 20u64),
+        group_width_ref: tpl[24u64],
+        num_group_width_bits: tpl[25u64],
+        group_len_ref: std.bytes.load_u32_be(tpl, 26u64),
+        group_len_inc: tpl[30u64],
+        group_len_last: std.bytes.load_u32_be(tpl, 31u64),
+        num_group_len_bits: tpl[35u64],
+    }
+}
+
+/// Template 5.3 — Complex Packing and Spatial Differencing (38 bytes).
+@derive(Copy, Eq, Show)
+pub struct ComplexSpatialParams {
+    pub complex: ComplexPackingParams
+    pub spatial_diff_order: u8
+    pub num_extra_desc_octets: u8
+}
+
+/// Template 5.4 — IEEE Floating Point Data (1 byte).
+@derive(Copy, Eq, Show)
+pub struct IeeeFloatParams {
+    pub precision: u8
+}
+
+/// Decoded Data Representation Template (`5.0`, `5.2`, `5.3`, `5.4`, or raw `Other`).
+@derive(Copy, Eq)
+pub enum DataRepresentationTemplate {
+    Simple(SimplePackingParams)
+    Complex(ComplexPackingParams)
+    ComplexSpatial(ComplexSpatialParams)
+    Ieee(IeeeFloatParams)
+    Other { pub template_number: u16, pub raw: [u8] }
+}
+
+/// Parsed Section 5 (Data Representation Section).
+@derive(Copy, Eq)
+pub struct Section5 {
+    pub num_values: u32
+    pub template_number: u16
+    pub template: DataRepresentationTemplate
+    pub raw_payload: [u8]
+}
+
+/// Parse Section 5 from its section body slice (after the 5-byte section header).
+pub fn Section5.parse_body(body: [u8]) -> Section5 from { body } fails { Grib2Error } {
+    if body.len() < 6u64 {
+        fail .Truncated { needed: 6u64, available: body.len() }
+    }
+    let num_values: u32 = std.bytes.load_u32_be(body, 0u64)
+    let template_number: u16 = std.bytes.load_u16_be(body, 4u64)
+    let tpl: [u8] = body[6u64..body.len()]
+
+    let template: DataRepresentationTemplate = if template_number == DATA_TEMPLATE_SIMPLE {
+        .Simple(SimplePackingParams.parse(tpl)?)
+    } else if template_number == DATA_TEMPLATE_COMPLEX {
+        .Complex(ComplexPackingParams.parse(tpl)?)
+    } else if template_number == DATA_TEMPLATE_COMPLEX_SPATIAL {
+        if tpl.len() < 38u64 {
+            fail .Truncated { needed: 38u64, available: tpl.len() }
+        }
+        let complex: ComplexPackingParams = ComplexPackingParams.parse(tpl)?
+        .ComplexSpatial(ComplexSpatialParams {
+            complex,
+            spatial_diff_order: tpl[36u64],
+            num_extra_desc_octets: tpl[37u64],
+        })
+    } else if template_number == DATA_TEMPLATE_IEEE {
+        if tpl.len() < 1u64 {
+            fail .Truncated { needed: 1u64, available: tpl.len() }
+        }
+        .Ieee(IeeeFloatParams { precision: tpl[0u64] })
+    } else {
+        .Other { template_number, raw: tpl }
+    }
+
+    Section5 {
+        num_values,
+        template_number,
+        template,
+        raw_payload: body,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 6 — Bit-Map Section & O(1) Bit-Map Access
+// ---------------------------------------------------------------------------
+
+/// Parsed Section 6 (Bit-Map Section).
+@derive(Copy, Eq)
+pub struct Section6 {
+    pub bitmap_indicator: u8
+    pub bitmap: [u8]
+}
+
+@inline
+pub fn Section6.parse_body(body: [u8]) -> Section6 from { body } fails { Grib2Error } {
+    if body.len() < 1u64 {
+        fail .Truncated { needed: 1u64, available: body.len() }
+    }
+    let bitmap_indicator: u8 = body[0u64]
+    let bitmap: [u8] = body[1u64..body.len()]
+    Section6 { bitmap_indicator, bitmap }
+}
+
+/// Zero-allocation O(1) bit-map accessor over Section 6 octets (MSB-first per WMO GRIB2).
+@derive(Copy, Eq)
+pub struct BitmapView {
+    pub bytes: [u8]
+}
+
+/// O(1) lookup: returns `true` if grid point `index` has a data value (`bit == 1`).
+/// Returns `false` if `index` is out of range or masked (`bit == 0`).
+@inline(always)
+pub fn BitmapView.is_present(bm: BitmapView, index: u64) -> bool {
+    let byte_idx: u64 = index >> 3u64
+    if byte_idx >= bm.bytes.len() {
+        return false
+    }
+    let bit_in_byte: u8 = (7u64 - (index & 7u64)).to_u8()
+    ((bm.bytes[byte_idx] >> bit_in_byte) & 1u8) != 0u8
+}
+
+/// Popcount of one-bits in a single byte (`0..=8`).
+@inline(always)
+priv fn popcount_u8(b0: u8) -> u32 {
+    let x: u32 = b0.to_u32()
+    x = x - ((x >> 1u32) & 0x55u32)
+    x = (x & 0x33u32) + ((x >> 2u32) & 0x33u32)
+    (x + (x >> 4u32)) & 0x0Fu32
+}
+
+/// Count how many grid points in `0..num_points` have bit `1` in `bm`.
+pub fn BitmapView.count_ones(bm: BitmapView, num_points: u64) -> u32 fails { Grib2Error } {
+    let needed_bytes: u64 = div_ceil_u64(num_points, 8u64)
+    if bm.bytes.len() < needed_bytes {
+        fail .InvalidBitmapLength { expected_bytes: needed_bytes, available_bytes: bm.bytes.len() }
+    }
+    let full_bytes: u64 = num_points >> 3u64
+    let rem_bits: u64 = num_points & 7u64
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < full_bytes {
+        count += popcount_u8(bm.bytes[i])
+        i += 1u64
+    }
+    if rem_bits > 0u64 {
+        let shift: u8 = (8u64 - rem_bits).to_u8()
+        count += popcount_u8(bm.bytes[full_bytes] >> shift)
+    }
+    count
+}
+
+/// Validate bit-map byte length and verify popcount matches `num_encoded` from Section 5.
+pub fn BitmapView.validate(bm: BitmapView, num_total: u64, num_encoded: u32) fails { Grib2Error } {
+    let actual: u32 = bm.count_ones(num_total)?
+    if actual != num_encoded {
+        fail .InconsistentBitmap { expected_ones: num_encoded, actual_ones: actual }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 7 — Data Section
+// ---------------------------------------------------------------------------
+
+/// Parsed Section 7 (Data Section).
+@derive(Copy, Eq)
+pub struct Section7 {
+    pub data: [u8]
+}
+
+// ---------------------------------------------------------------------------
+// Message & Submessage Framing + Zero-Alloc Iterators
+// ---------------------------------------------------------------------------
+
+/// Internal helper: validate and return `(sec_num, body_start, body_end, next_pos)` inside `msg[pos..end]`.
+/// Returns pure integer offsets so callers can mutate iterator state without holding borrows into `msg`.
+@inline
+priv fn read_section_bounds(msg: [u8], pos: u64, end: u64) -> (u8, u64, u64, u64) fails { Grib2Error } {
+    let rem: u64 = end - pos
+    if rem < SECTION_HEADER_LEN {
+        fail .Truncated { needed: SECTION_HEADER_LEN, available: rem }
+    }
+    let sec_len_u32: u32 = std.bytes.load_u32_be(msg, pos)
+    let sec_num: u8 = msg[pos + 4u64]
+    let sec_len: u64 = sec_len_u32.to_u64()
+    if sec_num < 1u8 || sec_num > 7u8 {
+        fail .InvalidSectionNumber { found: sec_num }
+    }
+    if sec_len < SECTION_HEADER_LEN || sec_len > rem {
+        fail .InvalidSectionLength { section: sec_num, declared: sec_len_u32, remaining: rem }
+    }
+    (sec_num, pos + SECTION_HEADER_LEN, pos + sec_len, pos + sec_len)
+}
+
+/// Zero-allocation view of one complete GRIB2 message (`"GRIB"` .. `"7777"`).
+@derive(Copy, Eq)
+pub struct Grib2MessageView {
+    pub raw: [u8]
+    pub msg_index: u64
+    pub section0: Section0
+    pub section1: Section1
+    pub body_start: u64
+    pub body_end: u64
+}
+
+/// Parse a single GRIB2 message starting at byte 0 of `data`.
+pub fn Grib2MessageView.parse(data: [u8]) -> Grib2MessageView from { data } fails { Grib2Error } {
+    parse_message_at(data, 0u64, 0u64)?
+}
+
+priv fn parse_message_at(data: [u8], start: u64, msg_index: u64) -> Grib2MessageView from { data } fails { Grib2Error } {
+    let rem: [u8] = data[start..data.len()]
+    let section0: Section0 = Section0.parse(rem)?
+    let msg_len: u64 = section0.total_length
+    let raw: [u8] = rem[0u64..msg_len]
+
+    // Verify Section 8 end marker "7777" at the final 4 octets of the message
+    let end_pos: u64 = msg_len - SECTION8_LEN
+    if raw[end_pos] != GRIB_END_MAGIC[0u64]
+        || raw[end_pos + 1u64] != GRIB_END_MAGIC[1u64]
+        || raw[end_pos + 2u64] != GRIB_END_MAGIC[2u64]
+        || raw[end_pos + 3u64] != GRIB_END_MAGIC[3u64]
+    {
+        fail .MissingEndMarker
+    }
+
+    // Section 1 must immediately follow Section 0 at offset 16
+    let (s1_num, s1_bs, s1_be, after_s1) = read_section_bounds(raw, SECTION0_LEN, end_pos)?
+    if s1_num != 1u8 {
+        fail .InvalidSectionOrder { expected: 1u8, found: s1_num }
+    }
+    let section1: Section1 = Section1.parse_body(raw[s1_bs..s1_be])?
+
+    Grib2MessageView {
+        raw,
+        msg_index,
+        section0,
+        section1,
+        body_start: after_s1,
+        body_end: end_pos,
+    }
+}
+
+/// Pure offset-only cursor state for stepping through submessages inside a GRIB2 message.
+@derive(Copy, Eq, Show)
+priv struct SubMessageCursor {
+    pos: u64
+    submsg_index: u64
+    has_sec2: bool
+    sec2_start: u64
+    sec2_end: u64
+    has_sec3: bool
+    sec3_start: u64
+    sec3_end: u64
+    has_bm: bool
+    bm_start: u64
+    bm_end: u64
+    done: bool
+}
+
+@inline(always)
+priv fn SubMessageCursor.new(body_start: u64) -> SubMessageCursor {
+    SubMessageCursor {
+        pos: body_start,
+        submsg_index: 0u64,
+        has_sec2: false,
+        sec2_start: 0u64,
+        sec2_end: 0u64,
+        has_sec3: false,
+        sec3_start: 0u64,
+        sec3_end: 0u64,
+        has_bm: false,
+        bm_start: 0u64,
+        bm_end: 0u64,
+        done: false,
+    }
+}
+
+/// Create a zero-allocation iterator over all submessages inside `msg`.
+@inline(always)
+pub fn Grib2MessageView.submessages(msg: Grib2MessageView) -> SubMessageIter from { msg } {
+    SubMessageIter {
+        msg,
+        cur: SubMessageCursor.new(msg.body_start),
+    }
+}
+
+/// Zero-allocation view of one GRIB2 submessage (Sections 0–7 resolved, including
+/// inherited Section 2/3 and Section 6 `254` reused bitmaps within the message).
+@derive(Copy, Eq)
+pub struct SubMessageView {
+    pub msg_index: u64
+    pub submsg_index: u64
+    pub section0: Section0
+    pub section1: Section1
+    pub section2: Option<Section2>
+    pub section3: Section3
+    pub section4: Section4
+    pub section5: Section5
+    pub section6: Section6
+    pub effective_bitmap: Option<BitmapView>
+    pub section7: Section7
+}
+
+/// Pure offset-only bounds of one resolved GRIB2 submessage inside a message buffer.
+@derive(Copy, Eq, Show)
+priv struct SubMessageSpan {
+    submsg_index: u64
+    has_sec2: bool
+    sec2_start: u64
+    sec2_end: u64
+    sec3_start: u64
+    sec3_end: u64
+    sec4_start: u64
+    sec4_end: u64
+    sec5_start: u64
+    sec5_end: u64
+    sec6_start: u64
+    sec6_end: u64
+    use_bm: bool
+    bm_start: u64
+    bm_end: u64
+    sec7_start: u64
+    sec7_end: u64
+}
+
+/// Advance `cur` over one submessage inside `raw[..body_end]` returning pure integer spans.
+priv fn step_submessage_offsets(raw: [u8], body_end: u64, mut cur: SubMessageCursor) -> Option<SubMessageSpan> fails { Grib2Error } {
+    if cur.done {
+        return .None
+    }
+    if cur.pos == body_end {
+        if cur.submsg_index == 0u64 {
+            cur.done = true
+            fail .Truncated { needed: SECTION_HEADER_LEN, available: 0u64 }
+        }
+        cur.done = true
+        return .None
+    }
+
+    let (sec_num, sec_bs, sec_be, next_pos) = read_section_bounds(raw, cur.pos, body_end)?
+
+    // Optional Section 2 (Local Use)
+    if sec_num == 2u8 {
+        cur.has_sec2 = true
+        cur.sec2_start = sec_bs
+        cur.sec2_end = sec_be
+        cur.pos = next_pos
+        let r2 = read_section_bounds(raw, cur.pos, body_end)?
+        sec_num = r2.0
+        sec_bs = r2.1
+        sec_be = r2.2
+        next_pos = r2.3
+        if sec_num != 3u8 {
+            cur.done = true
+            fail .InvalidSectionOrder { expected: 3u8, found: sec_num }
+        }
+    }
+
+    // Section 3 (Grid Definition) — required on first submessage, optional on subsequent ones
+    if sec_num == 3u8 {
+        cur.has_sec3 = true
+        cur.sec3_start = sec_bs
+        cur.sec3_end = sec_be
+        cur.pos = next_pos
+        let r3 = read_section_bounds(raw, cur.pos, body_end)?
+        sec_num = r3.0
+        sec_bs = r3.1
+        sec_be = r3.2
+        next_pos = r3.3
+    } else if sec_num == 4u8 {
+        if !cur.has_sec3 {
+            cur.done = true
+            fail .MissingGridDefinition
+        }
+    } else {
+        cur.done = true
+        fail .InvalidSectionOrder { expected: 3u8, found: sec_num }
+    }
+
+    // Section 4 (Product Definition)
+    if sec_num != 4u8 {
+        cur.done = true
+        fail .InvalidSectionOrder { expected: 4u8, found: sec_num }
+    }
+    let s4_bs: u64 = sec_bs
+    let s4_be: u64 = sec_be
+    cur.pos = next_pos
+
+    // Section 5 (Data Representation)
+    let (s5_num, s5_bs, s5_be, p5) = read_section_bounds(raw, cur.pos, body_end)?
+    if s5_num != 5u8 {
+        cur.done = true
+        fail .InvalidSectionOrder { expected: 5u8, found: s5_num }
+    }
+    cur.pos = p5
+
+    // Section 6 (Bit-Map)
+    let (s6_num, s6_bs, s6_be, p6) = read_section_bounds(raw, cur.pos, body_end)?
+    if s6_num != 6u8 {
+        cur.done = true
+        fail .InvalidSectionOrder { expected: 6u8, found: s6_num }
+    }
+    if s6_be - s6_bs < 1u64 {
+        cur.done = true
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let bm_ind: u8 = raw[s6_bs]
+    let use_bm: bool = false
+    let eff_bm_start: u64 = 0u64
+    let eff_bm_end: u64 = 0u64
+    if bm_ind == BITMAP_PRESENT {
+        cur.has_bm = true
+        cur.bm_start = s6_bs + 1u64
+        cur.bm_end = s6_be
+        use_bm = true
+        eff_bm_start = cur.bm_start
+        eff_bm_end = cur.bm_end
+    } else if bm_ind == BITMAP_REUSE_PREVIOUS {
+        if !cur.has_bm {
+            cur.done = true
+            fail .MissingPreviousBitmap
+        }
+        use_bm = true
+        eff_bm_start = cur.bm_start
+        eff_bm_end = cur.bm_end
+    } else if bm_ind != BITMAP_NONE {
+        cur.done = true
+        fail .UnsupportedBitmapIndicator { indicator: bm_ind }
+    }
+    cur.pos = p6
+
+    // Section 7 (Data)
+    let (s7_num, s7_bs, s7_be, p7) = read_section_bounds(raw, cur.pos, body_end)?
+    if s7_num != 7u8 {
+        cur.done = true
+        fail .InvalidSectionOrder { expected: 7u8, found: s7_num }
+    }
+    cur.pos = p7
+
+    let idx: u64 = cur.submsg_index
+    cur.submsg_index = idx + 1u64
+
+    .Some(SubMessageSpan {
+        submsg_index: idx,
+        has_sec2: cur.has_sec2,
+        sec2_start: cur.sec2_start,
+        sec2_end: cur.sec2_end,
+        sec3_start: cur.sec3_start,
+        sec3_end: cur.sec3_end,
+        sec4_start: s4_bs,
+        sec4_end: s4_be,
+        sec5_start: s5_bs,
+        sec5_end: s5_be,
+        sec6_start: s6_bs,
+        sec6_end: s6_be,
+        use_bm,
+        bm_start: eff_bm_start,
+        bm_end: eff_bm_end,
+        sec7_start: s7_bs,
+        sec7_end: s7_be,
+    })
+}
+
+/// Materialize a `SubMessageView` borrowing slices directly from `data[msg_start..msg_start + msg_len]`.
+priv fn materialize_submessage(
+    data: [u8],
+    msg_start: u64,
+    msg_len: u64,
+    msg_idx: u64,
+    s0: Section0,
+    s1_start: u64,
+    s1_end: u64,
+    sp: SubMessageSpan,
+) -> SubMessageView from { data } fails { Grib2Error } {
+    let raw: [u8] = data[msg_start..msg_start + msg_len]
+    let section1: Section1 = Section1.parse_body(raw[s1_start..s1_end])?
+    let section2: Option<Section2> = if sp.has_sec2 {
+        .Some(Section2 { payload: raw[sp.sec2_start..sp.sec2_end] })
+    } else {
+        .None
+    }
+    let section3: Section3 = Section3.parse_body(raw[sp.sec3_start..sp.sec3_end])?
+    let section4: Section4 = Section4.parse_body(raw[sp.sec4_start..sp.sec4_end])?
+    let section5: Section5 = Section5.parse_body(raw[sp.sec5_start..sp.sec5_end])?
+    let section6: Section6 = Section6.parse_body(raw[sp.sec6_start..sp.sec6_end])?
+    let effective_bitmap: Option<BitmapView> = if sp.use_bm {
+        .Some(BitmapView { bytes: raw[sp.bm_start..sp.bm_end] })
+    } else {
+        .None
+    }
+    let section7: Section7 = Section7 { data: raw[sp.sec7_start..sp.sec7_end] }
+
+    SubMessageView {
+        msg_index: msg_idx,
+        submsg_index: sp.submsg_index,
+        section0: s0,
+        section1,
+        section2,
+        section3,
+        section4,
+        section5,
+        section6,
+        effective_bitmap,
+        section7,
+    }
+}
+
+/// Zero-allocation iterator over submessages inside a single `Grib2MessageView`.
+/// Handles repeating sequences starting at Section 2, Section 3, or Section 4.
+@derive(Copy, Eq)
+pub struct SubMessageIter {
+    pub msg: Grib2MessageView
+    priv cur: SubMessageCursor
+}
+
+/// Advance to the next submessage in the GRIB2 message, or `.None` at Section 8 `"7777"`.
+pub fn SubMessageIter.next(mut it: SubMessageIter) -> Option<SubMessageView> from { it } fails { Grib2Error } {
+    let sp_opt: Option<SubMessageSpan> = step_submessage_offsets(it.msg.raw, it.msg.body_end, mut it.cur)?
+    match sp_opt {
+        .None => .None,
+        .Some(sp) => .Some(materialize_submessage(
+            it.msg.raw,
+            0u64,
+            it.msg.raw.len(),
+            it.msg.msg_index,
+            it.msg.section0,
+            SECTION0_LEN + SECTION_HEADER_LEN,
+            it.msg.body_start,
+            sp,
+        )?),
+    }
+}
+
+/// Zero-allocation iterator over consecutive GRIB2 messages in a byte stream.
+@derive(Copy, Eq)
+pub struct Grib2MessageIter {
+    pub data: [u8]
+    pub pos: u64
+    pub msg_index: u64
+}
+
+@inline(always)
+pub fn Grib2MessageIter.new(data: [u8]) -> Grib2MessageIter from { data } {
+    Grib2MessageIter { data, pos: 0u64, msg_index: 0u64 }
+}
+
+/// Advance to the next GRIB2 message in `data`, or `.None` at exact EOF.
+pub fn Grib2MessageIter.next(mut it: Grib2MessageIter) -> Option<Grib2MessageView> from { it } fails { Grib2Error } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let start: u64 = it.pos
+    let idx: u64 = it.msg_index
+    let rem_len: u64 = it.data.len() - start
+    if rem_len < SECTION0_LEN {
+        fail .Truncated { needed: SECTION0_LEN, available: rem_len }
+    }
+    let declared_len: u64 = std.bytes.load_u64_be(it.data, start + 8u64)
+    if declared_len < MIN_MESSAGE_LEN || declared_len > rem_len {
+        let _ = Section0.parse(it.data[start..it.data.len()])?
+        fail .InvalidMessageLength { declared: declared_len, available: rem_len }
+    }
+    it.pos = start + declared_len
+    it.msg_index = idx + 1u64
+    .Some(parse_message_at(it.data, start, idx)?)
+}
+
+/// Flat zero-allocation iterator yielding every `SubMessageView` across all messages.
+@derive(Copy, Eq)
+pub struct Grib2StreamIter {
+    pub data: [u8]
+    pub next_msg_pos: u64
+    pub next_msg_index: u64
+    priv in_msg: bool
+    priv cur_msg_start: u64
+    priv cur_msg_len: u64
+    priv cur_msg_idx: u64
+    priv cur_s0: Section0
+    priv cur_s1_end: u64
+    priv cur_sub: SubMessageCursor
+}
+
+@inline(always)
+pub fn Grib2StreamIter.new(data: [u8]) -> Grib2StreamIter from { data } {
+    Grib2StreamIter {
+        data,
+        next_msg_pos: 0u64,
+        next_msg_index: 0u64,
+        in_msg: false,
+        cur_msg_start: 0u64,
+        cur_msg_len: 0u64,
+        cur_msg_idx: 0u64,
+        cur_s0: Section0 {
+            discipline: .Meteorological,
+            discipline_raw: 0u8,
+            edition: 2u8,
+            total_length: 0u64,
+        },
+        cur_s1_end: 0u64,
+        cur_sub: SubMessageCursor.new(0u64),
+    }
+}
+
+/// Yield the next `SubMessageView` across all messages and submessages, with zero allocations.
+pub fn Grib2StreamIter.next(mut it: Grib2StreamIter) -> Option<SubMessageView> from { it } fails { Grib2Error } {
+    loop {
+        if it.in_msg {
+            let msg_start: u64 = it.cur_msg_start
+            let msg_len: u64 = it.cur_msg_len
+            let body_end: u64 = msg_len - SECTION8_LEN
+            let sp_opt: Option<SubMessageSpan> = step_submessage_offsets(
+                it.data[msg_start..msg_start + msg_len],
+                body_end,
+                mut it.cur_sub,
+            )?
+            if sp_opt is .Some(sp) {
+                return .Some(materialize_submessage(
+                    it.data,
+                    msg_start,
+                    msg_len,
+                    it.cur_msg_idx,
+                    it.cur_s0,
+                    SECTION0_LEN + SECTION_HEADER_LEN,
+                    it.cur_s1_end,
+                    sp,
+                )?)
+            }
+            it.in_msg = false
+        }
+        if it.next_msg_pos >= it.data.len() {
+            return .None
+        }
+        let start: u64 = it.next_msg_pos
+        let idx: u64 = it.next_msg_index
+        let s0: Section0 = Section0.parse(it.data[start..it.data.len()])?
+        let msg_len: u64 = s0.total_length
+        let end_pos: u64 = start + msg_len - SECTION8_LEN
+        if it.data[end_pos] != GRIB_END_MAGIC[0u64]
+            || it.data[end_pos + 1u64] != GRIB_END_MAGIC[1u64]
+            || it.data[end_pos + 2u64] != GRIB_END_MAGIC[2u64]
+            || it.data[end_pos + 3u64] != GRIB_END_MAGIC[3u64]
+        {
+            fail .MissingEndMarker
+        }
+        let (s1_num, s1_bs, s1_be, after_s1) = read_section_bounds(
+            it.data[start..start + msg_len],
+            SECTION0_LEN,
+            msg_len - SECTION8_LEN,
+        )?
+        if s1_num != 1u8 {
+            fail .InvalidSectionOrder { expected: 1u8, found: s1_num }
+        }
+        if s1_be - s1_bs < 16u64 {
+            fail .Truncated { needed: 16u64, available: s1_be - s1_bs }
+        }
+        it.next_msg_pos = start + msg_len
+        it.next_msg_index = idx + 1u64
+        it.cur_msg_start = start
+        it.cur_msg_len = msg_len
+        it.cur_msg_idx = idx
+        it.cur_s0 = s0
+        it.cur_s1_end = after_s1
+        it.cur_sub = SubMessageCursor.new(after_s1)
+        it.in_msg = true
+    }
+}

@@ -1,0 +1,809 @@
+/// Zero-allocation grid index and geographic `(lat, lon)` coordinate iterators for
+/// WMO GRIB2 Grid Definition Templates:
+/// - Template `3.0` (Latitude/Longitude Equidistant Cylindrical)
+/// - Template `3.10` (Mercator — spherical & ellipsoidal)
+/// - Template `3.20` (Polar Stereographic — spherical & ellipsoidal, North & South Pole)
+/// - Template `3.30` (Lambert Conformal Conic — spherical & ellipsoidal, tangent & secant cone)
+/// - Template `3.40` (Gaussian Latitude/Longitude — Legendre polynomial Newton-Raphson solver)
+///
+/// Every coordinate iterator is `@derive(Copy)` and performs zero heap allocations.
+namespace grib2_meteo
+
+const DEG_TO_RAD: f64 = std.f64.PI / 180.0f64
+const RAD_TO_DEG: f64 = 180.0f64 / std.f64.PI
+const FRAC_PI_4: f64 = std.f64.HALF_PI * 0.5f64
+const PROJ_EPS10: f64 = 1.0e-10f64
+
+/// Normalize longitude in degrees to `[-180.0, 180.0)`.
+@inline(always)
+pub fn normalize_lon_deg(lon: f64) -> f64 {
+    (lon + 540.0f64).rem_euclid(360.0f64) - 180.0f64
+}
+
+/// Normalize longitude in radians to `[-pi, pi)`.
+@inline(always)
+priv fn normalize_lon_rad(lam: f64) -> f64 {
+    (lam + std.f64.PI).rem_euclid(std.f64.TAU) - std.f64.PI
+}
+
+@inline(always)
+priv fn asinh_f64(x: f64) -> f64 {
+    (x + (x * x + 1.0f64).sqrt()).ln()
+}
+
+@inline(always)
+priv fn atanh_f64(x: f64) -> f64 {
+    0.5f64 * ((1.0f64 + x) / (1.0f64 - x)).ln()
+}
+
+// ---------------------------------------------------------------------------
+// Scanning-Mode 2D Grid Index Iterator `(i, j)`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over 2D grid indices `(i, j)` honoring WMO Flag Table 3.4.
+@derive(Copy, Eq, Show)
+pub struct GridIndexIter {
+    pub major_len: u32
+    pub minor_len: u32
+    pub scanning_mode: ScanningMode
+    pub major_pos: u32
+    pub minor_pos: u32
+    pub increments: bool
+}
+
+pub fn GridIndexIter.new(ni: u32, nj: u32, scanning_mode: ScanningMode) -> GridIndexIter fails { Grib2Error } {
+    if ni == 0u32 || nj == 0u32 || scanning_mode.has_unsupported_flags() {
+        fail .InvalidGridGeometry
+    }
+    let consecutive_i: bool = scanning_mode.is_consecutive_i()
+    let major_len: u32 = if consecutive_i { nj } else { ni }
+    let minor_len: u32 = if consecutive_i { ni } else { nj }
+    GridIndexIter {
+        major_len,
+        minor_len,
+        scanning_mode,
+        major_pos: 0u32,
+        minor_pos: 0u32,
+        increments: true,
+    }
+}
+
+@inline(always)
+pub fn GridIndexIter.remaining(it: GridIndexIter) -> u64 {
+    if it.major_pos >= it.major_len {
+        return 0u64
+    }
+    (it.major_len - it.major_pos).to_u64() * it.minor_len.to_u64() - it.minor_pos.to_u64()
+}
+
+@inline
+pub fn GridIndexIter.next(mut it: GridIndexIter) -> Option<(u32, u32)> {
+    if it.major_pos >= it.major_len {
+        return .None
+    }
+    let minor: u32 = if it.increments {
+        it.minor_pos
+    } else {
+        it.minor_len - it.minor_pos - 1u32
+    }
+    let major: u32 = it.major_pos
+    it.minor_pos += 1u32
+    if it.minor_pos == it.minor_len {
+        it.major_pos += 1u32
+        it.minor_pos = 0u32
+        if it.scanning_mode.scans_alternating_rows() {
+            it.increments = !it.increments
+        }
+    }
+    if it.scanning_mode.is_consecutive_i() {
+        .Some((minor, major))
+    } else {
+        .Some((major, minor))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ellipsoid & Conformal Projection Helpers (Mercator / Stereographic / LCC)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct Ellipsoid {
+    a: f64
+    b: f64
+    e: f64
+    e_sq: f64
+}
+
+priv fn ellipsoid_from_earth(earth: EarthShape) -> Ellipsoid fails { Grib2Error } {
+    let .Some((a, b)) = earth.radii() else {
+        fail .InvalidGridGeometry
+    }
+    if a <= 0.0f64 || b <= 0.0f64 || b > a * 1.0001f64 {
+        fail .InvalidGridGeometry
+    }
+    let f: f64 = (a - b) / a
+    let e_sq_raw: f64 = 2.0f64 * f - f * f
+    let e_sq: f64 = if e_sq_raw < 1.0e-15f64 { 0.0f64 } else { e_sq_raw }
+    let e: f64 = if e_sq == 0.0f64 { 0.0f64 } else { e_sq.sqrt() }
+    Ellipsoid { a, b, e, e_sq }
+}
+
+@inline(always)
+priv fn proj_m(sin_phi: f64, cos_phi: f64, e_sq: f64) -> f64 {
+    cos_phi / (1.0f64 - e_sq * sin_phi * sin_phi).sqrt()
+}
+
+@inline
+priv fn proj_t(cos_phi: f64, sin_phi: f64, e: f64) -> f64 {
+    let ratio: f64 = if sin_phi > 0.0f64 {
+        cos_phi / (1.0f64 + sin_phi)
+    } else {
+        (1.0f64 - sin_phi) / cos_phi
+    }
+    (e * atanh_f64(e * sin_phi)).exp() * ratio
+}
+
+/// Invert isometric latitude `sinh(psi) -> tan(phi)` via 5-iteration Newton-Raphson.
+priv fn sinhpsi2tanphi(taup: f64, e: f64) -> f64 fails { Grib2Error } {
+    let root_eps: f64 = std.f64.EPSILON.sqrt()
+    let tol: f64 = root_eps / 10.0f64
+    let tmax: f64 = 2.0f64 / root_eps
+    let e2m: f64 = 1.0f64 - e * e
+    let abs_taup: f64 = taup.abs()
+    let stol: f64 = tol * (if abs_taup > 1.0f64 { abs_taup } else { 1.0f64 })
+
+    let tau: f64 = if abs_taup > 70.0f64 {
+        taup * (e * atanh_f64(e)).exp()
+    } else {
+        taup / e2m
+    }
+    if tau.abs() >= tmax {
+        return tau
+    }
+
+    let iter: u32 = 0u32
+    while iter < 8u32 {
+        let tau1: f64 = (1.0f64 + tau * tau).sqrt()
+        let sig: f64 = (e * atanh_f64(e * tau / tau1)).sinh()
+        let taupa: f64 = (1.0f64 + sig * sig).sqrt() * tau - sig * tau1
+        let dtau: f64 = (taup - taupa) * (1.0f64 + e2m * (tau * tau))
+            / (e2m * tau1 * (1.0f64 + taupa * taupa).sqrt())
+        tau = tau + dtau
+        if dtau.abs() < stol {
+            return tau
+        }
+        iter += 1u32
+    }
+    fail .InvalidGridGeometry
+}
+
+priv fn proj_phi2(ts0: f64, e: f64) -> f64 fails { Grib2Error } {
+    let tan_phi: f64 = sinhpsi2tanphi((1.0f64 / ts0 - ts0) * 0.5f64, e)?
+    tan_phi.atan()
+}
+
+// ---------------------------------------------------------------------------
+// Template 3.0 — Latitude/Longitude Zero-Alloc Coordinate Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `(lat_deg, lon_deg)` iterator for Template `3.0` grids.
+@derive(Copy, Eq, Show)
+pub struct LatLonCoordIter {
+    pub ij: GridIndexIter
+    pub lat0: f64
+    pub dlat: f64
+    pub lon0: f64
+    pub dlon: f64
+    pub angle_unit: f64
+    pub normalize: bool
+}
+
+pub fn LatLonCoordIter.new(g: LatLonGrid, normalize: bool) -> LatLonCoordIter fails { Grib2Error } {
+    if g.ni == 0u32 || g.nj == 0u32 {
+        fail .InvalidGridGeometry
+    }
+    let ij: GridIndexIter = GridIndexIter.new(g.ni, g.nj, g.scanning_mode)?
+    let unit: f64 = g.angle_unit()
+    let lat0: f64 = g.first_lat.to_f64()
+    let lat1: f64 = g.last_lat.to_f64()
+    let dlat: f64 = if g.nj > 1u32 {
+        (lat1 - lat0) / (g.nj - 1u32).to_f64()
+    } else {
+        0.0f64
+    }
+
+    let lon0_raw: f64 = g.first_lon.to_f64()
+    let lon1_raw: f64 = g.last_lon.to_f64()
+    let scan_pos_i: bool = g.scanning_mode.scans_positively_i()
+    let lon_span_units: f64 = 360.0f64 / unit
+    let lon0: f64 = lon0_raw
+    let lon1: f64 = lon1_raw
+    if g.ni > 1u32 {
+        if scan_pos_i && lon1 < lon0 {
+            lon1 = lon1 + lon_span_units
+        } else if !scan_pos_i && lon1 > lon0 {
+            lon0 = lon0 + lon_span_units
+        }
+    }
+    let dlon: f64 = if g.ni > 1u32 {
+        (lon1 - lon0) / (g.ni - 1u32).to_f64()
+    } else {
+        0.0f64
+    }
+
+    LatLonCoordIter { ij, lat0, dlat, lon0, dlon, angle_unit: unit, normalize }
+}
+
+@inline
+pub fn LatLonCoordIter.next(mut it: LatLonCoordIter) -> Option<(f64, f64)> {
+    let .Some((i, j)) = it.ij.next() else { return .None }
+    let lat: f64 = (it.lat0 + j.to_f64() * it.dlat) * it.angle_unit
+    let lon_raw: f64 = (it.lon0 + i.to_f64() * it.dlon) * it.angle_unit
+    let lon: f64 = if it.normalize { normalize_lon_deg(lon_raw) } else { lon_raw }
+    .Some((lat, lon))
+}
+
+// ---------------------------------------------------------------------------
+// Template 3.10 — Mercator Zero-Alloc Coordinate Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `(lat_deg, lon_deg)` iterator for Template `3.10` Mercator grids.
+@derive(Copy, Eq, Show)
+pub struct MercatorCoordIter {
+    pub ij: GridIndexIter
+    priv lam0: f64
+    priv ak0: f64
+    priv e: f64
+    priv e_sq: f64
+    priv x0: f64
+    priv y0: f64
+    priv dx: f64
+    priv dy: f64
+    pub normalize: bool
+}
+
+priv fn merc_forward(lam: f64, phi: f64, e: f64, e_sq: f64) -> (f64, f64) {
+    if e_sq == 0.0f64 {
+        (lam, asinh_f64(phi.tan()))
+    } else {
+        let (sin_p, cos_p) = phi.sin_cos()
+        let y: f64 = asinh_f64(sin_p / cos_p) - e * atanh_f64(e * sin_p)
+        (lam, y)
+    }
+}
+
+pub fn MercatorCoordIter.new(g: MercatorGrid, normalize: bool) -> MercatorCoordIter fails { Grib2Error } {
+    if g.orientation != 0u32 || g.ni == 0u32 || g.nj == 0u32 {
+        fail .InvalidGridGeometry
+    }
+    let ij: GridIndexIter = GridIndexIter.new(g.ni, g.nj, g.scanning_mode)?
+    let ell: Ellipsoid = ellipsoid_from_earth(g.earth)?
+    let unit: f64 = 1.0e-6f64
+
+    let flon0: f64 = g.first_lon.to_f64() * unit
+    let llon0: f64 = g.last_lon.to_f64() * unit
+    let scan_pos_i: bool = g.scanning_mode.scans_positively_i()
+    let lon_diff: f64 = llon0 - flon0
+    let flon: f64 = if !scan_pos_i && lon_diff > 0.0f64 { flon0 + 360.0f64 } else { flon0 }
+    let llon: f64 = if scan_pos_i && lon_diff < 0.0f64 { llon0 + 360.0f64 } else { llon0 }
+    let flat: f64 = g.first_lat.to_f64() * unit
+    let llat: f64 = g.last_lat.to_f64() * unit
+
+    let lon_0_deg: f64 = (flon + llon) * 0.5f64
+    let lam0: f64 = lon_0_deg * DEG_TO_RAD
+    let phi_ts: f64 = (g.lad.to_f64() * unit * DEG_TO_RAD).abs()
+    if phi_ts >= std.f64.HALF_PI {
+        fail .InvalidGridGeometry
+    }
+    let k0: f64 = if ell.e_sq == 0.0f64 {
+        phi_ts.cos()
+    } else {
+        let (sp, cp) = phi_ts.sin_cos()
+        proj_m(sp, cp, ell.e_sq)
+    }
+    let ak0: f64 = ell.a * k0
+
+    let (fx_n, fy_n) = merc_forward(normalize_lon_rad(flon * DEG_TO_RAD - lam0), flat * DEG_TO_RAD, ell.e, ell.e_sq)
+    let (lx_n, ly_n) = merc_forward(normalize_lon_rad(llon * DEG_TO_RAD - lam0), llat * DEG_TO_RAD, ell.e, ell.e_sq)
+    let x0: f64 = fx_n * ak0
+    let y0: f64 = fy_n * ak0
+    let x1: f64 = lx_n * ak0
+    let y1: f64 = ly_n * ak0
+    let dx: f64 = if g.ni > 1u32 { (x1 - x0) / (g.ni - 1u32).to_f64() } else { 0.0f64 }
+    let dy: f64 = if g.nj > 1u32 { (y1 - y0) / (g.nj - 1u32).to_f64() } else { 0.0f64 }
+
+    MercatorCoordIter { ij, lam0, ak0, e: ell.e, e_sq: ell.e_sq, x0, y0, dx, dy, normalize }
+}
+
+pub fn MercatorCoordIter.next(mut it: MercatorCoordIter) -> Option<(f64, f64)> fails { Grib2Error } {
+    let .Some((i, j)) = it.ij.next() else { return .None }
+    let x: f64 = (it.x0 + it.dx * i.to_f64()) / it.ak0
+    let y: f64 = (it.y0 + it.dy * j.to_f64()) / it.ak0
+    let phi: f64 = if it.e_sq == 0.0f64 {
+        y.sinh().atan()
+    } else {
+        sinhpsi2tanphi(y.sinh(), it.e)?.atan()
+    }
+    let lam: f64 = normalize_lon_rad(x + it.lam0)
+    let lat_deg: f64 = phi * RAD_TO_DEG
+    let lon_deg: f64 = lam * RAD_TO_DEG
+    let lon_out: f64 = if it.normalize { normalize_lon_deg(lon_deg) } else { lon_deg }
+    .Some((lat_deg, lon_out))
+}
+
+// ---------------------------------------------------------------------------
+// Template 3.20 — Polar Stereographic Zero-Alloc Coordinate Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `(lat_deg, lon_deg)` iterator for Template `3.20` Polar Stereographic grids.
+@derive(Copy, Eq, Show)
+pub struct PolarStereographicCoordIter {
+    pub ij: GridIndexIter
+    priv lam0: f64
+    priv a: f64
+    priv e: f64
+    priv e_sq: f64
+    priv phi0: f64
+    priv akm1: f64
+    priv is_north: bool
+    priv x0: f64
+    priv y0: f64
+    priv dx: f64
+    priv dy: f64
+    pub normalize: bool
+}
+
+pub fn PolarStereographicCoordIter.new(g: PolarStereographicGrid, normalize: bool) -> PolarStereographicCoordIter fails { Grib2Error } {
+    if g.ni == 0u32 || g.nj == 0u32 || (g.projection_centre & 0x3Fu8) != 0u8 {
+        fail .InvalidGridGeometry
+    }
+    let ij: GridIndexIter = GridIndexIter.new(g.ni, g.nj, g.scanning_mode)?
+    let ell: Ellipsoid = ellipsoid_from_earth(g.earth)?
+    let unit: f64 = 1.0e-6f64
+    let is_north: bool = g.is_north_pole()
+    let phi0: f64 = if is_north { std.f64.HALF_PI } else { -std.f64.HALF_PI }
+    let lam0: f64 = g.lov.to_f64() * unit * DEG_TO_RAD
+    let phi_ts: f64 = (g.lad.to_f64() * unit * DEG_TO_RAD).abs()
+
+    let akm1: f64 = if ell.e_sq == 0.0f64 {
+        if (phi_ts - std.f64.HALF_PI).abs() < PROJ_EPS10 {
+            2.0f64
+        } else {
+            phi_ts.cos() / (FRAC_PI_4 - 0.5f64 * phi_ts).tan()
+        }
+    } else if (phi_ts - std.f64.HALF_PI).abs() < PROJ_EPS10 {
+        2.0f64 / ((1.0f64 + ell.e).pow(1.0f64 + ell.e) * (1.0f64 - ell.e).pow(1.0f64 - ell.e)).sqrt()
+    } else {
+        let (sp, cp) = phi_ts.sin_cos()
+        let tv: f64 = sp * ell.e
+        (cp / proj_t(cp, sp, ell.e)) / (1.0f64 - tv * tv).sqrt()
+    }
+
+    // Forward project first corner
+    let flat: f64 = g.first_lat.to_f64() * unit * DEG_TO_RAD
+    let flon: f64 = g.first_lon.to_f64() * unit * DEG_TO_RAD
+    let dlam: f64 = normalize_lon_rad(flon - lam0)
+    let (sin_l, cos_l) = dlam.sin_cos()
+    let (x0_n, y0_n) = if ell.e_sq == 0.0f64 {
+        let cl: f64 = if is_north { -cos_l } else { cos_l }
+        let ph: f64 = if is_north { -flat } else { flat }
+        let c: f64 = akm1 * (FRAC_PI_4 + 0.5f64 * ph).tan()
+        (c * sin_l, c * cl)
+    } else {
+        let (sp0, cp0) = flat.sin_cos()
+        let ph: f64 = if is_north { flat } else { -flat }
+        let cl: f64 = if is_north { cos_l } else { -cos_l }
+        let sp: f64 = if is_north { sp0 } else { -sp0 }
+        let r: f64 = if (ph - std.f64.HALF_PI).abs() < 1.0e-15f64 {
+            0.0f64
+        } else {
+            akm1 * proj_t(cp0, sp, ell.e)
+        }
+        (r * sin_l, -r * cl)
+    }
+
+    let dx_m: f64 = g.dx.to_f64() * 1.0e-3f64
+    let dy_m: f64 = g.dy.to_f64() * 1.0e-3f64
+    let dx: f64 = if !g.scanning_mode.scans_positively_i() && dx_m > 0.0f64 { -dx_m } else { dx_m }
+    let dy: f64 = if !g.scanning_mode.scans_positively_j() && dy_m > 0.0f64 { -dy_m } else { dy_m }
+
+    PolarStereographicCoordIter {
+        ij,
+        lam0,
+        a: ell.a,
+        e: ell.e,
+        e_sq: ell.e_sq,
+        phi0,
+        akm1,
+        is_north,
+        x0: x0_n * ell.a,
+        y0: y0_n * ell.a,
+        dx,
+        dy,
+        normalize,
+    }
+}
+
+pub fn PolarStereographicCoordIter.next(mut it: PolarStereographicCoordIter) -> Option<(f64, f64)> fails { Grib2Error } {
+    let .Some((i, j)) = it.ij.next() else { return .None }
+    let x: f64 = (it.x0 + it.dx * i.to_f64()) / it.a
+    let y: f64 = (it.y0 + it.dy * j.to_f64()) / it.a
+    let rho: f64 = x.hypot(y)
+
+    let (lam_rel, phi) = if it.e_sq == 0.0f64 {
+        let c: f64 = 2.0f64 * (rho / it.akm1).atan()
+        let cosc: f64 = c.cos()
+        let y_adj: f64 = if it.is_north { -y } else { y }
+        let cc_adj: f64 = if it.is_north { cosc } else { -cosc }
+        let ph: f64 = if rho.abs() <= PROJ_EPS10 { it.phi0 } else { cc_adj.asin() }
+        let lm: f64 = if x == 0.0f64 && y_adj == 0.0f64 { 0.0f64 } else { x.atan2(y_adj) }
+        (lm, ph)
+    } else {
+        let y_adj: f64 = if it.is_north { -y } else { y }
+        let tp: f64 = -rho / it.akm1
+        let phi_l: f64 = std.f64.HALF_PI - 2.0f64 * tp.atan()
+        let half_e: f64 = -0.5f64 * it.e
+        let iter: u32 = 0u32
+        let found: bool = false
+        let out_phi: f64 = phi_l
+        while iter < 10u32 {
+            let sin_p: f64 = it.e * phi_l.sin()
+            let ph: f64 = 2.0f64 * (tp * ((1.0f64 + sin_p) / (1.0f64 - sin_p)).pow(half_e)).atan() + std.f64.HALF_PI
+            if (phi_l - ph).abs() < PROJ_EPS10 {
+                out_phi = if it.is_north { ph } else { -ph }
+                found = true
+                break
+            }
+            phi_l = ph
+            iter += 1u32
+        }
+        if !found {
+            fail .InvalidGridGeometry
+        }
+        let lm: f64 = if x == 0.0f64 && y_adj == 0.0f64 { 0.0f64 } else { x.atan2(y_adj) }
+        (lm, out_phi)
+    }
+
+    let lam: f64 = normalize_lon_rad(lam_rel + it.lam0)
+    let lat_deg: f64 = phi * RAD_TO_DEG
+    let lon_deg: f64 = lam * RAD_TO_DEG
+    let lon_out: f64 = if it.normalize { normalize_lon_deg(lon_deg) } else { lon_deg }
+    .Some((lat_deg, lon_out))
+}
+
+// ---------------------------------------------------------------------------
+// Template 3.30 — Lambert Conformal Conic Zero-Alloc Coordinate Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `(lat_deg, lon_deg)` iterator for Template `3.30` Lambert Conformal grids.
+@derive(Copy, Eq, Show)
+pub struct LambertConformalCoordIter {
+    pub ij: GridIndexIter
+    priv lam0: f64
+    priv a: f64
+    priv e: f64
+    priv e_sq: f64
+    priv n: f64
+    priv c: f64
+    priv rho0: f64
+    priv x0: f64
+    priv y0: f64
+    priv dx: f64
+    priv dy: f64
+    pub normalize: bool
+}
+
+pub fn LambertConformalCoordIter.new(g: LambertConformalGrid, normalize: bool) -> LambertConformalCoordIter fails { Grib2Error } {
+    if g.ni == 0u32 || g.nj == 0u32 {
+        fail .InvalidGridGeometry
+    }
+    let ij: GridIndexIter = GridIndexIter.new(g.ni, g.nj, g.scanning_mode)?
+    let ell: Ellipsoid = ellipsoid_from_earth(g.earth)?
+    let unit: f64 = 1.0e-6f64
+
+    let lam0: f64 = g.lov.to_f64() * unit * DEG_TO_RAD
+    let phi0: f64 = g.lad.to_f64() * unit * DEG_TO_RAD
+    let phi1: f64 = g.latin1.to_f64() * unit * DEG_TO_RAD
+    let phi2: f64 = g.latin2.to_f64() * unit * DEG_TO_RAD
+
+    if (phi1 + phi2).abs() < std.f64.EPSILON {
+        fail .InvalidGridGeometry
+    }
+    let (sin1, cos1) = phi1.sin_cos()
+    let (sin2, cos2) = phi2.sin_cos()
+    if cos1.abs() < std.f64.EPSILON || phi1.abs() >= std.f64.HALF_PI
+        || cos2.abs() < std.f64.EPSILON || phi2.abs() >= std.f64.HALF_PI
+    {
+        fail .InvalidGridGeometry
+    }
+
+    let is_secant: bool = (phi1 - phi2).abs() >= std.f64.EPSILON
+    let phi0_at_pole: bool = (phi0.abs() - std.f64.HALF_PI).abs() < std.f64.EPSILON
+
+    let (n, c, rho0) = if ell.e_sq != 0.0f64 {
+        let m1: f64 = proj_m(sin1, cos1, ell.e_sq)
+        let t1: f64 = proj_t(cos1, sin1, ell.e)
+        let nv: f64 = if is_secant {
+            let m2: f64 = proj_m(sin2, cos2, ell.e_sq)
+            let t2: f64 = proj_t(cos2, sin2, ell.e)
+            let num: f64 = (m1 / m2).ln()
+            let den: f64 = (t1 / t2).ln()
+            if num == 0.0f64 || den == 0.0f64 { fail .InvalidGridGeometry }
+            num / den
+        } else {
+            sin1
+        }
+        let cv: f64 = m1 * t1.pow(-nv) / nv
+        let r0: f64 = if phi0_at_pole {
+            0.0f64
+        } else {
+            cv * proj_t(phi0.cos(), phi0.sin(), ell.e).pow(nv)
+        }
+        (nv, cv, r0)
+    } else {
+        let nv: f64 = if is_secant {
+            (cos1 / cos2).ln() / ((FRAC_PI_4 + 0.5f64 * phi2).tan() / (FRAC_PI_4 + 0.5f64 * phi1).tan()).ln()
+        } else {
+            sin1
+        }
+        if nv == 0.0f64 {
+            fail .InvalidGridGeometry
+        }
+        let cv: f64 = cos1 * (FRAC_PI_4 + 0.5f64 * phi1).tan().pow(nv) / nv
+        let r0: f64 = if phi0_at_pole {
+            0.0f64
+        } else {
+            cv * (FRAC_PI_4 + 0.5f64 * phi0).tan().pow(-nv)
+        }
+        (nv, cv, r0)
+    }
+
+    // Forward project first point
+    let flat: f64 = g.first_lat.to_f64() * unit * DEG_TO_RAD
+    let flon: f64 = g.first_lon.to_f64() * unit * DEG_TO_RAD
+    let dlam: f64 = normalize_lon_rad(flon - lam0)
+    let rho_f: f64 = if (flat.abs() - std.f64.HALF_PI).abs() < std.f64.EPSILON {
+        if flat * n <= 0.0f64 { fail .InvalidGridGeometry }
+        0.0f64
+    } else if ell.e_sq != 0.0f64 {
+        c * proj_t(flat.cos(), flat.sin(), ell.e).pow(n)
+    } else {
+        c * (FRAC_PI_4 + 0.5f64 * flat).tan().pow(-n)
+    }
+    let theta: f64 = dlam * n
+    let x0: f64 = (rho_f * theta.sin()) * ell.a
+    let y0: f64 = (rho0 - rho_f * theta.cos()) * ell.a
+
+    let dx_m: f64 = g.dx.to_f64() * 1.0e-3f64
+    let dy_m: f64 = g.dy.to_f64() * 1.0e-3f64
+    let dx: f64 = if !g.scanning_mode.scans_positively_i() && dx_m > 0.0f64 { -dx_m } else { dx_m }
+    let dy: f64 = if !g.scanning_mode.scans_positively_j() && dy_m > 0.0f64 { -dy_m } else { dy_m }
+
+    LambertConformalCoordIter {
+        ij,
+        lam0,
+        a: ell.a,
+        e: ell.e,
+        e_sq: ell.e_sq,
+        n,
+        c,
+        rho0,
+        x0,
+        y0,
+        dx,
+        dy,
+        normalize,
+    }
+}
+
+pub fn LambertConformalCoordIter.next(mut it: LambertConformalCoordIter) -> Option<(f64, f64)> fails { Grib2Error } {
+    let .Some((i, j)) = it.ij.next() else { return .None }
+    let x_n: f64 = (it.x0 + it.dx * i.to_f64()) / it.a
+    let y_n: f64 = it.rho0 - (it.y0 + it.dy * j.to_f64()) / it.a
+    let rho0: f64 = x_n.hypot(y_n)
+
+    let (lam_rel, phi) = if rho0 != 0.0f64 {
+        let rho: f64 = if it.n < 0.0f64 { -rho0 } else { rho0 }
+        let x: f64 = if it.n < 0.0f64 { -x_n } else { x_n }
+        let y: f64 = if it.n < 0.0f64 { -y_n } else { y_n }
+        let ph: f64 = if it.e_sq != 0.0f64 {
+            proj_phi2((rho / it.c).pow(1.0f64 / it.n), it.e)?
+        } else {
+            2.0f64 * ((it.c / rho).pow(1.0f64 / it.n)).atan() - std.f64.HALF_PI
+        }
+        (x.atan2(y) / it.n, ph)
+    } else {
+        (0.0f64, if it.n > 0.0f64 { std.f64.HALF_PI } else { -std.f64.HALF_PI })
+    }
+
+    let lam: f64 = normalize_lon_rad(lam_rel + it.lam0)
+    let lat_deg: f64 = phi * RAD_TO_DEG
+    let lon_deg: f64 = lam * RAD_TO_DEG
+    let lon_out: f64 = if it.normalize { normalize_lon_deg(lon_deg) } else { lon_deg }
+    .Some((lat_deg, lon_out))
+}
+
+// ---------------------------------------------------------------------------
+// Template 3.40 — Gaussian Latitude/Longitude (Zero-Alloc Legendre Solver)
+// ---------------------------------------------------------------------------
+
+/// Compute a single Gaussian latitude (in degrees, North-to-South ordering for `row in 0..total_rows`)
+/// by finding the `row`-th root of the Legendre polynomial `P_{total_rows}(x)` via Newton-Raphson.
+pub fn gaussian_latitude_deg(total_rows: u32, row: u32) -> f64 fails { Grib2Error } {
+    if total_rows == 0u32 || row >= total_rows {
+        fail .InvalidGridGeometry
+    }
+    if total_rows == 1u32 {
+        return 0.0f64
+    }
+    let nf: f64 = total_rows.to_f64()
+    let coeff: f64 = 1.0f64 - 1.0f64 / (8.0f64 * nf * nf) + 1.0f64 / (8.0f64 * nf * nf * nf)
+    let theta: f64 = (4.0f64 * row.to_f64() + 3.0f64) * std.f64.PI / (4.0f64 * nf + 2.0f64)
+    let x: f64 = coeff * theta.cos()
+
+    let iter: u32 = 0u32
+    while iter < 12u32 {
+        let p0: f64 = 1.0f64
+        let p1: f64 = x
+        let k: u32 = 2u32
+        while k <= total_rows {
+            let kf: f64 = k.to_f64()
+            let pk: f64 = ((2.0f64 * kf - 1.0f64) * x * p1 - (kf - 1.0f64) * p0) / kf
+            p0 = p1
+            p1 = pk
+            k += 1u32
+        }
+        let denom: f64 = 1.0f64 - x * x
+        if denom == 0.0f64 {
+            fail .InvalidGridGeometry
+        }
+        let fpx: f64 = (nf * (p0 - x * p1)) / denom
+        let dx: f64 = p1 / fpx
+        x = x - dx
+        if dx.abs() < std.f64.EPSILON * 2.0f64 {
+            return x.asin() * RAD_TO_DEG
+        }
+        iter += 1u32
+    }
+    fail .InvalidGridGeometry
+}
+
+/// Zero-allocation `(lat_deg, lon_deg)` iterator for Template `3.40` Gaussian grids.
+/// Caches the current latitude row so `P_nj` is solved at most once per latitude circle.
+@derive(Copy, Eq, Show)
+pub struct GaussianCoordIter {
+    pub ij: GridIndexIter
+    pub nj: u32
+    pub scans_pos_j: bool
+    pub lon0: f64
+    pub dlon: f64
+    pub angle_unit: f64
+    pub normalize: bool
+    priv cached_j: u32
+    priv has_cached: bool
+    priv cached_lat: f64
+}
+
+pub fn GaussianCoordIter.new(g: GaussianGrid, normalize: bool) -> GaussianCoordIter fails { Grib2Error } {
+    if g.ni == 0u32 || g.nj == 0u32 {
+        fail .InvalidGridGeometry
+    }
+    let ij: GridIndexIter = GridIndexIter.new(g.ni, g.nj, g.scanning_mode)?
+    let unit: f64 = g.angle_unit()
+    let scan_pos_i: bool = g.scanning_mode.scans_positively_i()
+    let lon_span_units: f64 = 360.0f64 / unit
+    let lon0: f64 = g.first_lon.to_f64()
+    let lon1: f64 = g.last_lon.to_f64()
+    if g.ni > 1u32 {
+        if scan_pos_i && lon1 < lon0 {
+            lon1 = lon1 + lon_span_units
+        } else if !scan_pos_i && lon1 > lon0 {
+            lon0 = lon0 + lon_span_units
+        }
+    }
+    let dlon: f64 = if g.ni > 1u32 {
+        (lon1 - lon0) / (g.ni - 1u32).to_f64()
+    } else {
+        0.0f64
+    }
+    GaussianCoordIter {
+        ij,
+        nj: g.nj,
+        scans_pos_j: g.scanning_mode.scans_positively_j(),
+        lon0,
+        dlon,
+        angle_unit: unit,
+        normalize,
+        cached_j: 0u32,
+        has_cached: false,
+        cached_lat: 0.0f64,
+    }
+}
+
+pub fn GaussianCoordIter.next(mut it: GaussianCoordIter) -> Option<(f64, f64)> fails { Grib2Error } {
+    let .Some((i, j)) = it.ij.next() else { return .None }
+    let lat: f64 = if it.has_cached && it.cached_j == j {
+        it.cached_lat
+    } else {
+        let row: u32 = if it.scans_pos_j { it.nj - 1u32 - j } else { j }
+        let lv: f64 = gaussian_latitude_deg(it.nj, row)?
+        it.cached_j = j
+        it.has_cached = true
+        it.cached_lat = lv
+        lv
+    }
+    let lon_raw: f64 = (it.lon0 + i.to_f64() * it.dlon) * it.angle_unit
+    let lon: f64 = if it.normalize { normalize_lon_deg(lon_raw) } else { lon_raw }
+    .Some((lat, lon))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Alloc Grid Coordinate Iterator
+// ---------------------------------------------------------------------------
+
+/// Unified `@derive(Copy)` zero-allocation coordinate iterator across all 5 supported Grid Templates.
+@derive(Copy, Eq, Show)
+pub enum GridCoordIter {
+    LatLon(LatLonCoordIter)
+    Mercator(MercatorCoordIter)
+    PolarStereographic(PolarStereographicCoordIter)
+    LambertConformal(LambertConformalCoordIter)
+    Gaussian(GaussianCoordIter)
+}
+
+pub fn GridCoordIter.next(mut it: GridCoordIter) -> Option<(f64, f64)> fails { Grib2Error } {
+    match it {
+        .LatLon(inner) => {
+            let cur: LatLonCoordIter = inner
+            let v: Option<(f64, f64)> = cur.next()
+            it = .LatLon(cur)
+            v
+        }
+        .Mercator(inner) => {
+            let cur: MercatorCoordIter = inner
+            let v: Option<(f64, f64)> = cur.next()?
+            it = .Mercator(cur)
+            v
+        }
+        .PolarStereographic(inner) => {
+            let cur: PolarStereographicCoordIter = inner
+            let v: Option<(f64, f64)> = cur.next()?
+            it = .PolarStereographic(cur)
+            v
+        }
+        .LambertConformal(inner) => {
+            let cur: LambertConformalCoordIter = inner
+            let v: Option<(f64, f64)> = cur.next()?
+            it = .LambertConformal(cur)
+            v
+        }
+        .Gaussian(inner) => {
+            let cur: GaussianCoordIter = inner
+            let v: Option<(f64, f64)> = cur.next()?
+            it = .Gaussian(cur)
+            v
+        }
+    }
+}
+
+/// Create a zero-allocation `(lat, lon)` coordinate iterator (longitudes normalized to `[-180, 180)`).
+pub fn Section3.coords(s3: Section3) -> GridCoordIter fails { Grib2Error } {
+    s3.coords_with_normalization(true)?
+}
+
+/// Create a zero-allocation `(lat, lon)` coordinate iterator with configurable longitude normalization.
+pub fn Section3.coords_with_normalization(s3: Section3, normalize: bool) -> GridCoordIter fails { Grib2Error } {
+    match s3.template {
+        .LatLon(g) => .LatLon(LatLonCoordIter.new(g, normalize)?),
+        .Mercator(g) => .Mercator(MercatorCoordIter.new(g, normalize)?),
+        .PolarStereographic(g) => .PolarStereographic(PolarStereographicCoordIter.new(g, normalize)?),
+        .LambertConformal(g) => .LambertConformal(LambertConformalCoordIter.new(g, normalize)?),
+        .Gaussian(g) => .Gaussian(GaussianCoordIter.new(g, normalize)?),
+        .Other { template_number, .. } => fail .UnsupportedGridTemplate { template: template_number },
+    }
+}
+
+/// Convenience: iterate `(lat, lon)` grid coordinates directly from a `SubMessageView`.
+pub fn SubMessageView.coords(sub: SubMessageView) -> GridCoordIter fails { Grib2Error } {
+    sub.section3.coords()?
+}

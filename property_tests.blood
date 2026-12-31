@@ -1,0 +1,328 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `Grib2MessageIter`,
+/// `SubMessageIter`, `Grib2StreamIter`, `decode_values_into` (`Template 5.0`, `5.2`,
+/// `5.3`, `5.4`), and `GridCoordIter` (Templates `3.0`, `3.10`, `3.20`, `3.30`, `3.40`),
+/// plus `std.Tape` round-trip property suites and zero-trap fuzzing on arbitrary bytes.
+namespace grib2_meteo
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_and_decode(buf: [u8], mut scratch: [f32]) -> u64 fails { Grib2Error } {
+    let acc: u64 = 0u64
+    let mit: Grib2MessageIter = Grib2MessageIter.new(buf)
+    loop {
+        let .Some(msg) = mit.next()? else { break }
+        acc = acc + msg.section0.discipline_raw.to_u64() + msg.section1.originating_center.to_u64()
+        let sit: SubMessageIter = msg.submessages()
+        loop {
+            let .Some(sub) = sit.next()? else { break }
+            let n: u64 = decode_values_into(sub, mut scratch)?
+            acc = acc + n + sub.section4.product_template_number.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                acc = (acc * 0x0100_0000_01b3u64) ^ f32_canonical_bits(scratch[i]).to_u64()
+                i += 1u64
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_flat_stream_and_coords(buf: [u8], mut scratch: [f32]) -> u64 fails { Grib2Error } {
+    let acc: u64 = 0u64
+    let it: Grib2StreamIter = Grib2StreamIter.new(buf)
+    loop {
+        let .Some(sub) = it.next()? else { break }
+        let n: u64 = decode_values_into(sub, mut scratch)?
+        let cit: GridCoordIter = sub.coords()?
+        let pts: u64 = 0u64
+        loop {
+            let .Some((lat, lon)) = cit.next()? else { break }
+            acc = acc ^ lat.to_bits() ^ lon.to_bits()
+            pts += 1u64
+        }
+        acc = acc + n + pts
+    }
+    acc
+}
+
+test "budget_zero_alloc_simple_ieee_bitmap_and_all_5_grids" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let p0: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 6i32, FixedSurface.new(103u8, 0i8, 2i32))
+    let nan: f32 = std.f32.NAN
+    let v_bm: [f32; 8] = [270.0f32, nan, 272.5f32, 275.0f32, nan, 280.0f32, 282.5f32, 285.0f32]
+    let v_plain: [f32; 8] = [1000.0f32, 1002.0f32, 1004.0f32, 1006.0f32, 1008.0f32, 1010.0f32, 1012.0f32, 1014.0f32]
+    let v4: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    // Grid 3.0 LatLon: bpv=12 with bitmap, bpv=0 constant, bpv=10, IEEE f32, IEEE f64
+    w.set_grid_latlon(LatLonGrid.regular(4u32, 2u32, 40_000_000i32, -10_000_000i32, 39_000_000i32, -7_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8))?
+    w.add_field_simple(p0, 270.0f32, -1i16, 0i16, 12u8, v_bm)?
+    w.add_field_simple_reuse_bitmap(p0, 270.0f32, -1i16, 0i16, 16u8, v_bm)?
+    w.add_field_simple(p0, 1000.0f32, 1i16, 0i16, 10u8, v_plain)?
+    w.add_field_simple(p0, 288.0f32, 0i16, 0i16, 0u8, [288.0f32; 8])?
+    w.add_field_ieee_f32(p0, v_bm)?
+    w.add_field_ieee_f64(p0, [1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64])?
+
+    // Grid 3.10 Mercator
+    w.begin_message(.Oceanographic, Section1Config.noaa_gfs(dt))?
+    w.set_grid_mercator(MercatorGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 2u32, nj: 2u32, first_lat: -10_000_000i32, first_lon: 10_000_000i32,
+        resolution_flags: 0u8, lad: 20_000_000i32, last_lat: 10_000_000i32, last_lon: 30_000_000i32,
+        scanning_mode: ScanningMode { raw: 0x40u8 }, orientation: 0u32, di: 10_000_000u32, dj: 10_000_000u32,
+    })?
+    w.add_field_simple(p0, 1.0f32, 0i16, 0i16, 8u8, v4)?
+
+    // Grid 3.20 Polar Stereographic
+    w.set_grid_polar_stereographic(PolarStereographicGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 2u32, nj: 2u32, first_lat: 60_000_000i32, first_lon: 0i32,
+        resolution_flags: 0x08u8, lad: 60_000_000i32, lov: 0i32, dx: 10_000_000u32, dy: 10_000_000u32,
+        projection_centre: 0u8, scanning_mode: ScanningMode { raw: 0x40u8 },
+    })?
+    w.add_field_simple(p0, 1.0f32, 0i16, 0i16, 8u8, v4)?
+
+    // Grid 3.30 Lambert Conformal
+    w.set_grid_lambert(LambertConformalGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 2u32, nj: 2u32, first_lat: 30_000_000i32, first_lon: 260_000_000i32,
+        resolution_flags: 0u8, lad: 40_000_000i32, lov: 265_000_000i32, dx: 5_000_000u32, dy: 5_000_000u32,
+        projection_centre: 0u8, scanning_mode: ScanningMode { raw: 0x40u8 },
+        latin1: 30_000_000i32, latin2: 60_000_000i32, south_pole_lat: -90_000_000i32, south_pole_lon: 0i32,
+    })?
+    w.add_field_simple(p0, 1.0f32, 0i16, 0i16, 8u8, v4)?
+
+    // Grid 3.40 Gaussian
+    w.set_grid_gaussian(GaussianGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 2u32, nj: 2u32, basic_angle: 0u32, subdivisions: 0xFFFF_FFFFu32,
+        first_lat: 35_264_390i32, first_lon: 0i32, resolution_flags: 0x30u8,
+        last_lat: -35_264_390i32, last_lon: 180_000_000i32, di: 180_000_000u32, n: 1u32,
+        scanning_mode: ScanningMode { raw: 0x00u8 },
+    })?
+    w.add_field_simple(p0, 1.0f32, 0i16, 0i16, 8u8, v4)?
+
+    let raw: Vec<u8> = w.finish()?
+    let scratch: [f32; 8] = [0.0f32; 8]
+    assert zero_alloc_stream_and_decode(raw.view_of(), mut scratch)? != 0u64
+    assert zero_alloc_flat_stream_and_coords(raw.view_of(), mut scratch)? != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_complex_decode(buf: [u8], mut scratch: [f32]) -> u64 fails { Grib2Error } {
+    let it: Grib2StreamIter = Grib2StreamIter.new(buf)
+    let .Some(sub) = it.next()? else { return 0u64 }
+    decode_values_into(sub, mut scratch)?
+}
+
+test "budget_zero_alloc_complex_and_spatial_differencing" {
+    let s5: Vec<u8> = build_sec5_complex(
+        5u32, DATA_TEMPLATE_COMPLEX, 0.0f32, 2u8, 0u8,
+        2u32, 0u8, 2u8, 1u32, 1u8, 3u32, 2u8, 0u8, 0u8,
+    )
+    let raw: Vec<u8> = build_raw_grib2_s567(5u32, s5.view_of(), [0xFFu8], [0x60u8, 0x60u8, 0x40u8, 0x63u8])
+    let scratch: [f32; 5] = [0.0f32; 5]
+    assert zero_alloc_complex_decode(raw.view_of(), mut scratch)? == 5u64
+    assert scratch[0u64] == 1.0f32 && scratch[4u64] == 5.0f32
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip Suite
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "property_simple_packing_exact_roundtrip_and_zero_alloc" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bpvs: [u8; 6] = [0u8, 4u8, 8u8, 10u8, 12u8, 16u8]
+    let exps: [i16; 5] = [-4i16, -2i16, -1i16, 0i16, 2i16]
+    let scratch: [f32; 64] = [0.0f32; 64]
+
+    for _ in 0u64..25u64 {
+        let ni: u32 = 1u32 + t.pick(8u64).to_u32()
+        let nj: u32 = 1u32 + t.pick(8u64).to_u32()
+        let npts: u64 = (ni * nj).to_u64()
+        let bpv: u8 = bpvs[t.pick(6u64)]
+        let exp: i16 = exps[t.pick(5u64)]
+        let ref_val: f32 = (t.pick(600u64).to_i32() - 300i32).to_f32()
+        let use_bm: bool = t.pick(2u64) == 1u64
+
+        let vals: Vec<f32> = Vec.with_capacity<f32>(npts)
+        let max_code: u64 = if bpv == 0u8 { 0u64 } else if bpv >= 12u8 { 1023u64 } else { (1u64 << bpv.to_u64()) - 1u64 }
+        let bin_s: f32 = pow2_f32(exp)
+        let i: u64 = 0u64
+        while i < npts {
+            if use_bm && t.pick(5u64) == 0u64 {
+                vals.push(std.f32.NAN)
+            } else {
+                let code: u32 = if max_code == 0u64 { 0u32 } else { t.pick(max_code + 1u64).to_u32() }
+                vals.push(ref_val + (code.to_f32() * bin_s))
+            }
+            i += 1u64
+        }
+
+        let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+        let lat0: i32 = (t.pick(160u64).to_i32() - 80i32) * 1_000_000i32
+        let lon0: i32 = (t.pick(300u64).to_i32() - 150i32) * 1_000_000i32
+        let g: LatLonGrid = LatLonGrid.regular(
+            ni, nj, lat0, lon0, lat0 + (nj.to_i32() - 1i32) * 500_000i32,
+            lon0 + (ni.to_i32() - 1i32) * 500_000i32, 500_000u32, 500_000u32, 0x40u8,
+        )
+        let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, t.pick(72u64).to_i32(), FixedSurface.new(103u8, 0i8, 2i32))
+        let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+        w.set_grid_latlon(g)?
+        w.add_field_simple(prod, ref_val, exp, 0i16, bpv, vals.view_of())?
+        let raw: Vec<u8> = w.finish()?
+
+        let _ = zero_alloc_stream_and_decode(raw.view_of(), mut scratch)?
+        let k: u64 = 0u64
+        while k < npts {
+            assert f32_canonical_bits(scratch[k]) == f32_canonical_bits(vals[k])
+            k += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Suite on Arbitrary & Mutated GRIB2 Bytes
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_grib2_inner(buf: [u8], mut scratch: [f32]) -> u64 fails { Grib2Error } {
+    let it: Grib2StreamIter = Grib2StreamIter.new(buf)
+    let acc: u64 = 0u64
+    let sub_limit: u64 = 0u64
+    while sub_limit < 8u64 {
+        let .Some(sub) = it.next()? else { break }
+        acc = acc + sub.section3.num_data_points.to_u64() + sub.section5.num_values.to_u64()
+        if sub.section3.num_data_points <= 64u32 {
+            let n: u64 = decode_values_into(sub, mut scratch)?
+            acc = acc + n
+        }
+        let cit: GridCoordIter = sub.coords()?
+        let pts: u64 = 0u64
+        while pts < 4u64 {
+            let .Some((la, lo)) = cit.next()? else { break }
+            acc = acc ^ la.to_bits() ^ lo.to_bits()
+            pts += 1u64
+        }
+        sub_limit += 1u64
+    }
+    acc
+}
+
+priv fn fuzz_try_grib2(buf: [u8], mut scratch: [f32]) -> u64 {
+    fuzz_try_grib2_inner(buf, mut scratch) catch {
+        Grib2Error.Truncated { .. }
+        | Grib2Error.IntegerOverflow
+        | Grib2Error.InvalidMagic
+        | Grib2Error.UnsupportedEdition { .. }
+        | Grib2Error.InvalidMessageLength { .. }
+        | Grib2Error.InvalidSectionLength { .. }
+        | Grib2Error.InvalidSectionNumber { .. }
+        | Grib2Error.InvalidSectionOrder { .. }
+        | Grib2Error.MissingGridDefinition
+        | Grib2Error.MissingEndMarker
+        | Grib2Error.UnsupportedGridTemplate { .. }
+        | Grib2Error.UnsupportedProductTemplate { .. }
+        | Grib2Error.UnsupportedDataTemplate { .. }
+        | Grib2Error.UnsupportedOriginalFieldType { .. }
+        | Grib2Error.UnsupportedBitmapIndicator { .. }
+        | Grib2Error.MissingPreviousBitmap
+        | Grib2Error.UnsupportedFloatPrecision { .. }
+        | Grib2Error.UnsupportedGroupSplitting { .. }
+        | Grib2Error.UnsupportedMissingValueManagement { .. }
+        | Grib2Error.UnsupportedSpatialDiffOrder { .. }
+        | Grib2Error.InvalidSpatialDiffOctets { .. }
+        | Grib2Error.InvalidBitsPerValue { .. }
+        | Grib2Error.InvalidBitmapLength { .. }
+        | Grib2Error.InconsistentBitmap { .. }
+        | Grib2Error.DataLengthMismatch { .. }
+        | Grib2Error.BufferTooSmall { .. }
+        | Grib2Error.InvalidGridGeometry
+        | Grib2Error.InvalidWriterInput => 0u64,
+    }
+}
+
+test "fuzz_grib2_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(4u32, 2u32, 40_000_000i32, 0i32, 39_000_000i32, 3_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(103u8, 0i8, 2i32))
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    w.add_field_simple(p, 273.0f32, -1i16, 0i16, 12u8, [273.0f32, std.f32.NAN, 274.0f32, 275.0f32, 276.0f32, 277.0f32, 278.0f32, 279.0f32])?
+    let base: Vec<u8> = w.finish()?
+
+    let scratch: [f32; 64] = [0.0f32; 64]
+    for _ in 0u64..50u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 220u64)
+        let _ = fuzz_try_grib2(raw.view_of(), mut scratch)
+
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = t.pick(mutated.len() + 1u64)
+        let _ = fuzz_try_grib2(mutated.view_of()[0u64..trunc_len], mut scratch)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ieee_f64(buf: [u8], mut scratch: [f64]) -> u64 fails { Grib2Error } {
+    let it: Grib2StreamIter = Grib2StreamIter.new(buf)
+    let .Some(sub) = it.next()? else { return 0u64 }
+    decode_ieee_f64_into(sub, mut scratch)?
+}
+
+test "budget_zero_alloc_spatial_differencing_and_ieee_f64" {
+    // Template 5.3 spatial differencing zero-alloc proof
+    let bw: BitWriter = BitWriter.new()
+    bw.write_bits(3u32, 3u32)
+    bw.write_bits(2u32, 3u32)
+    bw.write_bits(5u32, 3u32)
+    let packed: Vec<u8> = bw.finish()
+    let s7: std.bytes.Bytes = std.bytes.Bytes.new()
+    s7.push_byte(50u8)
+    s7.push_byte(0x83u8)
+    s7.push_bytes(packed.view_of())
+    let s5: Vec<u8> = build_sec5_complex(
+        3u32, DATA_TEMPLATE_COMPLEX_SPATIAL, 0.0f32, 0u8, 0u8,
+        1u32, 3u8, 0u8, 0u32, 1u8, 3u32, 0u8, 1u8, 1u8,
+    )
+    let raw_sd: Vec<u8> = build_raw_grib2_s567(3u32, s5.view_of(), [0xFFu8], s7.view_of())
+    let out32: [f32; 3] = [0.0f32; 3]
+    assert zero_alloc_complex_decode(raw_sd.view_of(), mut out32)? == 3u64
+    assert out32[0u64] == 50.0f32 && out32[1u64] == 49.0f32 && out32[2u64] == 51.0f32
+
+    // Template 5.4 IEEE f64 zero-alloc proof
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(2u32, 2u32, 0i32, 0i32, 1_000_000i32, 1_000_000i32, 1_000_000u32, 1_000_000u32, 0x40u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    w.add_field_ieee_f64(p, [1.25f64, std.f64.NAN, -42.5f64, 100.75f64])?
+    let raw_f64: Vec<u8> = w.finish()?
+    let out64: [f64; 4] = [0.0f64; 4]
+    assert zero_alloc_ieee_f64(raw_f64.view_of(), mut out64)? == 4u64
+    assert out64[0u64] == 1.25f64 && out64[1u64].is_nan() && out64[2u64] == -42.5f64 && out64[3u64] == 100.75f64
+}

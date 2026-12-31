@@ -1,0 +1,818 @@
+/// Comprehensive unit tests for GRIB2 Sections 0–8, WMO sign-magnitude integers,
+/// all 5 Grid Definition Templates (3.0, 3.10, 3.20, 3.30, 3.40) with coordinate
+/// verification against pygrib/ecCodes reference points, all 4 Product Definition
+/// Templates (4.0, 4.1, 4.8, 4.9), bitmaps (0, 254, 255), multi-message and
+/// multi-submessage framing, and corruption/truncation handling.
+namespace grib2_meteo
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+// ---------------------------------------------------------------------------
+// 1. WMO Sign-Magnitude Integers & Scaling Math
+// ---------------------------------------------------------------------------
+
+test "wmo_sign_magnitude_i8_i16_i24_i32_and_bytes" {
+    // 8-bit sign-magnitude
+    assert decode_grib_i8(0x00u8) == 0i8
+    assert decode_grib_i8(0x80u8) == 0i8
+    assert decode_grib_i8(0x40u8) == 64i8
+    assert decode_grib_i8(0x01u8) == 1i8
+    assert decode_grib_i8(0x81u8) == -1i8
+    assert decode_grib_i8(0xC0u8) == -64i8
+    assert decode_grib_i8(0xFFu8) == -127i8
+    assert encode_grib_i8(64i8) == 0x40u8
+    assert encode_grib_i8(-1i8) == 0x81u8
+    assert encode_grib_i8(-64i8) == 0xC0u8
+    assert encode_grib_i8(-127i8) == 0xFFu8
+
+    // 16-bit sign-magnitude (E, D scale factors)
+    assert decode_grib_i16(0x0040u16) == 64i16
+    assert decode_grib_i16(0x0001u16) == 1i16
+    assert decode_grib_i16(0x8001u16) == -1i16
+    assert decode_grib_i16(0x801Au16) == -26i16
+    assert decode_grib_i16(0x8040u16) == -64i16
+    assert decode_grib_i16(0xFFFFu16) == -32767i16
+    assert encode_grib_i16(-26i16) == 0x801Au16
+    assert encode_grib_i16(-32767i16) == 0xFFFFu16
+    assert encode_grib_i16(0i16) == 0x0000u16
+
+    // 24-bit sign-magnitude
+    assert decode_grib_i24(0x55u8, 0xAAu8, 0xAAu8) == 0x55AAAAi32
+    assert decode_grib_i24(0xD5u8, 0xAAu8, 0xAAu8) == -0x55AAAAi32
+    assert decode_grib_i24(0x80u8, 0xAAu8, 0xAAu8) == -0x00AAAAi32
+
+    // 32-bit sign-magnitude (latitudes, longitudes, surface values)
+    assert decode_grib_i32(0x0000_0000u32) == 0i32
+    assert decode_grib_i32(0x8000_0000u32) == 0i32
+    assert decode_grib_i32(0x8000_0001u32) == -1i32
+    assert decode_grib_i32(0x8000_0000u32 | 90_000_000u32) == -90_000_000i32
+    assert decode_grib_i32(0x8000_0000u32 | 120_500_000u32) == -120_500_000i32
+    assert decode_grib_i32(359_760_000u32) == 359_760_000i32
+    assert decode_grib_i32(0x55AA_AAAAu32) == 0x55AA_AAAAi32
+    assert decode_grib_i32(0xD5AA_AAAAu32) == -0x55AA_AAAAi32
+    assert encode_grib_i32(-90_000_000i32) == (0x8000_0000u32 | 90_000_000u32)
+    assert encode_grib_i32(-120_500_000i32) == (0x8000_0000u32 | 120_500_000u32)
+    assert encode_grib_i32(359_760_000i32) == 359_760_000u32
+
+    // 1..=4 byte variable-width sign-magnitude helper
+    assert decode_grib_int_bytes([0x9Du8], 0u64, 1u8)? == -29i32
+    assert decode_grib_int_bytes([0x80u8, 0x01u8], 0u64, 2u8)? == -1i32
+    assert decode_grib_int_bytes([0x80u8, 0x00u8, 0x01u8], 0u64, 3u8)? == -1i32
+    assert decode_grib_int_bytes([0x80u8, 0x00u8, 0x00u8, 0x01u8], 0u64, 4u8)? == -1i32
+
+    // Power-of-2 & power-of-10 scaling
+    assert pow2_f32(0i16) == 1.0f32
+    assert pow2_f32(1i16) == 2.0f32
+    assert pow2_f32(-1i16) == 0.5f32
+    assert pow2_f32(-4i16) == 0.0625f32
+    assert pow2_f32(10i16) == 1024.0f32
+    assert inv_pow10_f32(0i16) == 1.0f32
+    assert inv_pow10_f32(-2i16) == 100.0f32
+    assert approx_eq(inv_pow10_f32(2i16).to_f64(), 0.01f64, 1.0e-7f64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Section 0, Section 1, Section 2 & All Disciplines
+// ---------------------------------------------------------------------------
+
+test "sections_0_1_2_disciplines_and_local_use" {
+    let dt: GribDateTime = GribDateTime {
+        year: 2026u16, month: 12u8, day: 31u8, hour: 12u8, minute: 30u8, second: 45u8,
+    }
+    let s1: Section1Config = Section1Config {
+        originating_center: 98u16, // ECMWF
+        subcenter: 4u16,
+        master_tables_version: 31u8,
+        local_tables_version: 2u8,
+        significance_of_ref_time: 1u8,
+        ref_time: dt,
+        production_status: 0u8,
+        data_type: 2u8,
+    }
+    let grid: LatLonGrid = LatLonGrid.regular(
+        2u32, 2u32, -45_000_000i32, -120_000_000i32, -44_000_000i32, -119_000_000i32,
+        1_000_000u32, 1_000_000u32, 0x40u8,
+    )
+    let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 6i32, FixedSurface.new(103u8, 0i8, 2i32))
+    let vals: [f32; 4] = [273.0f32, 274.0f32, 275.0f32, 276.0f32]
+
+    let w: Grib2Writer = Grib2Writer.new(.Oceanographic, s1)
+    w.write_local_use([0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])?
+    w.set_grid_latlon(grid)?
+    w.add_field_simple(prod, 273.0f32, 0i16, 0i16, 8u8, vals)?
+    let raw: Vec<u8> = w.finish()?
+
+    let msg: Grib2MessageView = Grib2MessageView.parse(raw.view_of())?
+    assert msg.section0.discipline == .Oceanographic
+    assert msg.section0.discipline_raw == 10u8
+    assert msg.section0.edition == 2u8
+    assert msg.section0.total_length == raw.len()
+    assert msg.section1.originating_center == 98u16
+    assert msg.section1.subcenter == 4u16
+    assert msg.section1.master_tables_version == 31u8
+    assert msg.section1.local_tables_version == 2u8
+    assert msg.section1.significance_of_ref_time == 1u8
+    assert msg.section1.ref_time == dt
+    assert msg.section1.production_status == 0u8
+    assert msg.section1.data_type == 2u8
+
+    let sit: SubMessageIter = msg.submessages()
+    let .Some(sub) = sit.next()? else { assert false; return }
+    let .Some(s2) = sub.section2 else { assert false; return }
+    assert s2.payload.len() == 4u64
+    assert s2.payload[0u64] == 0xCAu8 && s2.payload[3u64] == 0xBEu8
+
+    // Check negative sign-magnitude lat & lon preserved in Section 3
+    match sub.section3.template {
+        .LatLon(g) => {
+            assert g.first_lat == -45_000_000i32
+            assert g.first_lon == -120_000_000i32
+            assert g.last_lat == -44_000_000i32
+            assert g.last_lon == -119_000_000i32
+        }
+        _ => assert false,
+    }
+    assert sit.next()? is .None
+
+    // Check Discipline round-trip for all enum variants
+    assert Discipline.from_raw(0u8) == .Meteorological
+    assert Discipline.from_raw(1u8) == .Hydrological
+    assert Discipline.from_raw(2u8) == .LandSurface
+    assert Discipline.from_raw(3u8) == .Space
+    assert Discipline.from_raw(4u8) == .SpaceWeather
+    assert Discipline.from_raw(10u8) == .Oceanographic
+    assert Discipline.from_raw(42u8) == .Other { code: 42u8 }
+    assert Discipline.Other { code: 42u8 }.to_raw() == 42u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. Grid Templates 3.0, 3.10, 3.20, 3.30, 3.40 & Coordinate Iterators
+// ---------------------------------------------------------------------------
+
+test "grid_3_0_latlon_scanning_modes_and_wraparound" {
+    // Microdegree precision test (from grib-rs latlon.rs)
+    let g1: LatLonGrid = LatLonGrid.regular(
+        3u32, 2u32, 35_000_001i32, 139_000_001i32, 35_000_002i32, 139_000_003i32,
+        1u32, 1u32, 0x40u8,
+    )
+    let it1: LatLonCoordIter = LatLonCoordIter.new(g1, true)?
+    let .Some((lat0, lon0)) = it1.next() else { assert false; return }
+    let .Some((lat1, lon1)) = it1.next() else { assert false; return }
+    let .Some((lat2, lon2)) = it1.next() else { assert false; return }
+    let .Some((lat3, lon3)) = it1.next() else { assert false; return }
+    assert approx_eq(lat0, 35.000001f64, 1.0e-10f64) && approx_eq(lon0, 139.000001f64, 1.0e-10f64)
+    assert approx_eq(lat1, 35.000001f64, 1.0e-10f64) && approx_eq(lon1, 139.000002f64, 1.0e-10f64)
+    assert approx_eq(lat2, 35.000001f64, 1.0e-10f64) && approx_eq(lon2, 139.000003f64, 1.0e-10f64)
+    assert approx_eq(lat3, 35.000002f64, 1.0e-10f64) && approx_eq(lon3, 139.000001f64, 1.0e-10f64)
+
+    // Decreasing longitude with +i scan crossing prime meridian (CMC 0.24 deg: 180 -> 179.76)
+    let g2: LatLonGrid = LatLonGrid.regular(
+        1500u32, 2u32, -90_000_000i32, 180_000_000i32, 90_000_000i32, 179_760_000i32,
+        240_000u32, 180_000_000u32, 0x40u8,
+    )
+    let it2: LatLonCoordIter = LatLonCoordIter.new(g2, true)?
+    let .Some((a0, b0)) = it2.next() else { assert false; return }
+    let .Some((a1, b1)) = it2.next() else { assert false; return }
+    let .Some((a2, b2)) = it2.next() else { assert false; return }
+    assert approx_eq(a0, -90.0f64, 1.0e-9f64) && approx_eq(b0, -180.0f64, 1.0e-9f64)
+    assert approx_eq(a1, -90.0f64, 1.0e-9f64) && approx_eq(b1, -179.76f64, 1.0e-9f64)
+    assert approx_eq(a2, -90.0f64, 1.0e-9f64) && approx_eq(b2, -179.52f64, 1.0e-9f64)
+
+    // Boustrophedon (alternating rows) scanning mode 0b00010000 = 0x10
+    let ij: GridIndexIter = GridIndexIter.new(2u32, 3u32, ScanningMode { raw: 0x10u8 })?
+    assert ij.next() == .Some((0u32, 0u32))
+    assert ij.next() == .Some((1u32, 0u32))
+    assert ij.next() == .Some((1u32, 1u32))
+    assert ij.next() == .Some((0u32, 1u32))
+    assert ij.next() == .Some((0u32, 2u32))
+    assert ij.next() == .Some((1u32, 2u32))
+    assert ij.next() == .None
+
+    // Consecutive-j + alternating columns (0b00110000 = 0x30)
+    let ij2: GridIndexIter = GridIndexIter.new(2u32, 3u32, ScanningMode { raw: 0x30u8 })?
+    assert ij2.next() == .Some((0u32, 0u32))
+    assert ij2.next() == .Some((0u32, 1u32))
+    assert ij2.next() == .Some((0u32, 2u32))
+    assert ij2.next() == .Some((1u32, 2u32))
+    assert ij2.next() == .Some((1u32, 1u32))
+    assert ij2.next() == .Some((1u32, 0u32))
+    assert ij2.next() == .None
+}
+
+test "grid_3_10_mercator_roundtrip_and_pygrib_reference" {
+    // Exact NOAA ds.wwa.bin Mercator definition (verified vs pygrib in grib-rs)
+    let g: MercatorGrid = MercatorGrid {
+        earth: EarthShape {
+            shape: 1u8,
+            spherical_radius_scale: 0u8,
+            spherical_radius_value: 6_371_200u32,
+            major_axis_scale: 0u8,
+            major_axis_value: 0u32,
+            minor_axis_scale: 0u8,
+            minor_axis_value: 0u32,
+        },
+        ni: 2517u32,
+        nj: 1793u32,
+        first_lat: -30_419_200i32,
+        first_lon: 129_906_005i32,
+        resolution_flags: 0u8,
+        lad: 20_000_000i32,
+        last_lat: 80_010_000i32,
+        last_lon: 10_710_000i32,
+        scanning_mode: ScanningMode { raw: 0b0101_0000u8 },
+        orientation: 0u32,
+        di: 10_000_000u32,
+        dj: 10_000_000u32,
+    }
+    let it: MercatorCoordIter = MercatorCoordIter.new(g, true)?
+    let .Some((lat0, lon0)) = it.next()? else { assert false; return }
+    let .Some((lat1, lon1)) = it.next()? else { assert false; return }
+    assert approx_eq(lat0, -30.4192f64, 3.0e-5f64)
+    assert approx_eq(lon0, 129.906005f64, 3.0e-5f64)
+    assert approx_eq(lat1, -30.4192f64, 3.0e-5f64)
+    assert approx_eq(lon1, 130.00171406f64, 3.0e-5f64)
+
+    // Wire round-trip via Grib2Writer with a small ellipsoidal WGS84 Mercator grid
+    let small: MercatorGrid = MercatorGrid {
+        earth: EarthShape {
+            shape: 5u8, // WGS84 ellipsoid
+            spherical_radius_scale: 255u8,
+            spherical_radius_value: 0xFFFF_FFFFu32,
+            major_axis_scale: 0u8,
+            major_axis_value: 0u32,
+            minor_axis_scale: 0u8,
+            minor_axis_value: 0u32,
+        },
+        ni: 3u32,
+        nj: 2u32,
+        first_lat: -10_000_000i32,
+        first_lon: 10_000_000i32,
+        resolution_flags: 0u8,
+        lad: 20_000_000i32,
+        last_lat: 10_000_000i32,
+        last_lon: 30_000_000i32,
+        scanning_mode: ScanningMode { raw: 0x40u8 },
+        orientation: 0u32,
+        di: 10_000_000u32,
+        dj: 10_000_000u32,
+    }
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 6u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_mercator(small)?
+    let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    w.add_field_simple(prod, 280.0f32, 0i16, 0i16, 8u8, [280.0f32, 281.0f32, 282.0f32, 283.0f32, 284.0f32, 285.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let msg: Grib2MessageView = Grib2MessageView.parse(raw.view_of())?
+    let sit: SubMessageIter = msg.submessages()
+    let .Some(sub) = sit.next()? else { assert false; return }
+    assert sub.section3.grid_template_number == GRID_TEMPLATE_MERCATOR
+    let cit: GridCoordIter = sub.coords()?
+    let .Some((c_lat0, c_lon0)) = cit.next()? else { assert false; return }
+    assert approx_eq(c_lat0, -10.0f64, 1.0e-5f64) && approx_eq(c_lon0, 10.0f64, 1.0e-5f64)
+    let count: u64 = 1u64
+    let last_lat: f64 = c_lat0
+    let last_lon: f64 = c_lon0
+    loop {
+        let .Some((la, lo)) = cit.next()? else { break }
+        last_lat = la
+        last_lon = lo
+        count += 1u64
+    }
+    assert count == 6u64
+    assert approx_eq(last_lat, 10.0f64, 1.0e-5f64) && approx_eq(last_lon, 30.0f64, 1.0e-5f64)
+}
+
+test "grid_3_20_polar_stereographic_and_pygrib_reference" {
+    // Exact CMC RDPA Polar Stereographic grid from grib-rs/src/grid/polar_stereographic.rs
+    let g: PolarStereographicGrid = PolarStereographicGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 935u32,
+        nj: 824u32,
+        first_lat: 18_145_030i32,
+        first_lon: 217_107_456i32,
+        resolution_flags: 0x08u8,
+        lad: 60_000_000i32,
+        lov: 249_000_000i32,
+        dx: 10_000_000u32,
+        dy: 10_000_000u32,
+        projection_centre: 0x00u8, // North Pole
+        scanning_mode: ScanningMode { raw: 0x40u8 },
+    }
+    let it: PolarStereographicCoordIter = PolarStereographicCoordIter.new(g, true)?
+    let .Some((lat0, lon0)) = it.next()? else { assert false; return }
+    let .Some((lat1, lon1)) = it.next()? else { assert false; return }
+    assert approx_eq(lat0, 18.14503f64, 1.0e-4f64)
+    assert approx_eq(lon0, -142.892544f64, 1.0e-4f64)
+    assert approx_eq(lat1, 18.17840149f64, 1.0e-4f64)
+    assert approx_eq(lon1, -142.83604096f64, 1.0e-4f64)
+
+    // Wire round-trip via Grib2Writer with South Pole ellipsoidal grid (WGS84)
+    let sp: PolarStereographicGrid = PolarStereographicGrid {
+        earth: EarthShape {
+            shape: 5u8,
+            spherical_radius_scale: 255u8,
+            spherical_radius_value: 0xFFFF_FFFFu32,
+            major_axis_scale: 0u8,
+            major_axis_value: 0u32,
+            minor_axis_scale: 0u8,
+            minor_axis_value: 0u32,
+        },
+        ni: 2u32,
+        nj: 2u32,
+        first_lat: -65_000_000i32,
+        first_lon: 20_000_000i32,
+        resolution_flags: 0x08u8,
+        lad: -71_000_000i32,
+        lov: 20_000_000i32,
+        dx: 25_000_000u32,
+        dy: 25_000_000u32,
+        projection_centre: 0x80u8, // South Pole
+        scanning_mode: ScanningMode { raw: 0x40u8 },
+    }
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 6u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_polar_stereographic(sp)?
+    let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    w.add_field_simple(prod, 240.0f32, 0i16, 0i16, 8u8, [240.0f32, 241.0f32, 242.0f32, 243.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let sit: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = sit.next()? else { assert false; return }
+    assert sub.section3.grid_template_number == GRID_TEMPLATE_POLAR_STEREOGRAPHIC
+    let cit: GridCoordIter = sub.coords()?
+    let .Some((s_lat0, s_lon0)) = cit.next()? else { assert false; return }
+    assert approx_eq(s_lat0, -65.0f64, 1.0e-5f64)
+    assert approx_eq(s_lon0, 20.0f64, 1.0e-5f64)
+}
+
+test "grid_3_30_lambert_conformal_and_pygrib_reference" {
+    // Exact NOAA NDFD ds.critfireo.bin Lambert grid from grib-rs/src/grid/lambert.rs
+    let g: LambertConformalGrid = LambertConformalGrid {
+        earth: EarthShape {
+            shape: 1u8,
+            spherical_radius_scale: 0u8,
+            spherical_radius_value: 6_371_200u32,
+            major_axis_scale: 0u8,
+            major_axis_value: 0u32,
+            minor_axis_scale: 0u8,
+            minor_axis_value: 0u32,
+        },
+        ni: 2145u32,
+        nj: 1377u32,
+        first_lat: 20_190_000i32,
+        first_lon: 238_449_996i32,
+        resolution_flags: 0u8,
+        lad: 25_000_000i32,
+        lov: 265_000_000i32,
+        dx: 2_539_703u32,
+        dy: 2_539_703u32,
+        projection_centre: 0u8,
+        scanning_mode: ScanningMode { raw: 0b0101_0000u8 },
+        latin1: 25_000_000i32,
+        latin2: 25_000_000i32,
+        south_pole_lat: -90_000_000i32,
+        south_pole_lon: 0i32,
+    }
+    let it: LambertConformalCoordIter = LambertConformalCoordIter.new(g, true)?
+    let .Some((lat0, lon0)) = it.next()? else { assert false; return }
+    let .Some((lat1, lon1)) = it.next()? else { assert false; return }
+    assert approx_eq(lat0, 20.19f64, 1.0e-4f64)
+    assert approx_eq(lon0, -121.550004f64, 1.0e-4f64)
+    assert approx_eq(lat1, 20.19442682f64, 1.0e-4f64)
+    assert approx_eq(lon1, -121.52621665f64, 1.0e-4f64)
+
+    // Wire round-trip via Grib2Writer with secant-cone ellipsoidal WGS84 Lambert grid
+    let secant: LambertConformalGrid = LambertConformalGrid {
+        earth: EarthShape {
+            shape: 5u8,
+            spherical_radius_scale: 255u8,
+            spherical_radius_value: 0xFFFF_FFFFu32,
+            major_axis_scale: 0u8,
+            major_axis_value: 0u32,
+            minor_axis_scale: 0u8,
+            minor_axis_value: 0u32,
+        },
+        ni: 2u32,
+        nj: 2u32,
+        first_lat: 35_000_000i32,
+        first_lon: 260_000_000i32,
+        resolution_flags: 0u8,
+        lad: 40_000_000i32,
+        lov: 265_000_000i32,
+        dx: 5_000_000u32,
+        dy: 5_000_000u32,
+        projection_centre: 0u8,
+        scanning_mode: ScanningMode { raw: 0x40u8 },
+        latin1: 30_000_000i32,
+        latin2: 60_000_000i32,
+        south_pole_lat: -90_000_000i32,
+        south_pole_lon: 0i32,
+    }
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 6u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_lambert(secant)?
+    let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    w.add_field_simple(prod, 290.0f32, 0i16, 0i16, 8u8, [290.0f32, 291.0f32, 292.0f32, 293.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let sit: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = sit.next()? else { assert false; return }
+    assert sub.section3.grid_template_number == GRID_TEMPLATE_LAMBERT_CONFORMAL
+    let cit: GridCoordIter = sub.coords()?
+    let .Some((la0, lo0)) = cit.next()? else { assert false; return }
+    assert approx_eq(la0, 35.0f64, 1.0e-5f64)
+    assert approx_eq(lo0, -100.0f64, 1.0e-5f64)
+}
+
+test "grid_3_40_gaussian_legendre_roots_and_era40_reference" {
+    // Analytical N=1 and N=2
+    assert gaussian_latitude_deg(1u32, 0u32)? == 0.0f64
+    let r2: f64 = (1.0f64 / 3.0f64.sqrt()).asin() * (180.0f64 / std.f64.PI)
+    assert approx_eq(gaussian_latitude_deg(2u32, 0u32)?, r2, 1.0e-12f64)
+    assert approx_eq(gaussian_latitude_deg(2u32, 1u32)?, -r2, 1.0e-12f64)
+
+    // ERA-40 N=160 reference latitudes from grib-rs/src/grid/gaussian.rs
+    assert approx_eq(gaussian_latitude_deg(160u32, 0u32)?, 89.1416f64, 1.0e-4f64)
+    assert approx_eq(gaussian_latitude_deg(160u32, 1u32)?, 88.0294f64, 1.0e-4f64)
+    assert approx_eq(gaussian_latitude_deg(160u32, 79u32)?, 0.5607f64, 1.0e-4f64)
+    assert approx_eq(gaussian_latitude_deg(160u32, 80u32)?, -0.5607f64, 1.0e-4f64)
+    assert approx_eq(gaussian_latitude_deg(160u32, 159u32)?, -89.1416f64, 1.0e-4f64)
+
+    // Wire round-trip via Grib2Writer
+    let g: GaussianGrid = GaussianGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni: 4u32,
+        nj: 2u32,
+        basic_angle: 0u32,
+        subdivisions: 0xFFFF_FFFFu32,
+        first_lat: 35_264_390i32,
+        first_lon: 0i32,
+        resolution_flags: 0x30u8,
+        last_lat: -35_264_390i32,
+        last_lon: 270_000_000i32,
+        di: 90_000_000u32,
+        n: 1u32,
+        scanning_mode: ScanningMode { raw: 0x00u8 },
+    }
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 6u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_gaussian(g)?
+    let prod: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    w.add_field_simple(prod, 270.0f32, 0i16, 0i16, 8u8, [270.0f32, 271.0f32, 272.0f32, 273.0f32, 274.0f32, 275.0f32, 276.0f32, 277.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let sit: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub) = sit.next()? else { assert false; return }
+    assert sub.section3.grid_template_number == GRID_TEMPLATE_GAUSSIAN
+    let cit: GridCoordIter = sub.coords()?
+    let .Some((la0, lo0)) = cit.next()? else { assert false; return }
+    let .Some((la1, lo1)) = cit.next()? else { assert false; return }
+    assert approx_eq(la0, r2, 1.0e-12f64) && approx_eq(lo0, 0.0f64, 1.0e-9f64)
+    assert approx_eq(la1, r2, 1.0e-12f64) && approx_eq(lo1, 90.0f64, 1.0e-9f64)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Section 4 Product Templates (4.0, 4.1, 4.8, 4.9)
+// ---------------------------------------------------------------------------
+
+test "section4_templates_4_0_4_1_4_8_and_4_9" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 15u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let end_dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 15u8, hour: 6u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(2u32, 2u32, 10_000_000i32, 0i32, 9_000_000i32, 1_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let p0: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 12i32, FixedSurface.new(100u8, 0i8, 85000i32))
+    let ens: EnsembleInfo = EnsembleInfo { ensemble_type: 3u8, perturbation_number: 7u8, num_forecasts: 30u8 }
+    let sp: [StatisticalProcess; 1] = [StatisticalProcess {
+        statistical_process_type: 1u8, // Accumulation
+        time_increment_type: 2u8,
+        time_range_unit: TIME_UNIT_HOUR,
+        time_range_len: 6u32,
+        time_increment_unit: 255u8,
+        time_increment_len: 0u32,
+    }]
+    let vals: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+
+    // Multi-submessage: 4.0, 4.1, 4.8 inside one GRIB2 message
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    w.add_field_simple(p0, 1.0f32, 0i16, 0i16, 8u8, vals)?
+    w.add_ensemble_simple(p0, ens, 1.0f32, 0i16, 0i16, 8u8, vals)?
+    w.add_statistical_simple(p0, end_dt, 0u32, sp, 1.0f32, 0i16, 0i16, 8u8, vals)?
+    let raw: Vec<u8> = w.finish()?
+
+    let msg: Grib2MessageView = Grib2MessageView.parse(raw.view_of())?
+    let it: SubMessageIter = msg.submessages()
+
+    let .Some(s0) = it.next()? else { assert false; return }
+    assert s0.section4.product_template_number == PROD_TEMPLATE_ANALYSIS
+    assert s0.section4.parameter_category() == .Some(0u8)
+    assert s0.section4.parameter_number() == .Some(0u8)
+    assert s0.section4.forecast_time() == .Some(12i32)
+    assert s0.section4.unit_of_time_range() == .Some(TIME_UNIT_HOUR)
+    let .Some(fs1) = s0.section4.first_fixed_surface() else { assert false; return }
+    assert fs1.surface_type == 100u8
+    let .Some(fv1) = fs1.value() else { assert false; return }
+    assert approx_eq(fv1, 85000.0f64, 1.0e-9f64)
+    let .Some(fs2) = s0.section4.second_fixed_surface() else { assert false; return }
+    assert fs2.is_missing && fs2.value() is .None
+
+    let .Some(s1) = it.next()? else { assert false; return }
+    assert s1.section4.product_template_number == PROD_TEMPLATE_ENSEMBLE
+    match s1.section4.template {
+        .Ensemble { ensemble, .. } => {
+            assert ensemble.ensemble_type == 3u8
+            assert ensemble.perturbation_number == 7u8
+            assert ensemble.num_forecasts == 30u8
+        }
+        _ => assert false,
+    }
+
+    let .Some(s2) = it.next()? else { assert false; return }
+    assert s2.section4.product_template_number == PROD_TEMPLATE_STATISTICAL
+    match s2.section4.template {
+        .Statistical { stat, .. } => {
+            assert stat.end_of_interval == end_dt
+            assert stat.num_time_ranges == 1u8
+            let pit: StatisticalProcessIter = stat.processes()
+            let .Some(proc0) = pit.next() else { assert false; return }
+            assert proc0.statistical_process_type == 1u8
+            assert proc0.time_range_len == 6u32
+            assert pit.next() is .None
+        }
+        _ => assert false,
+    }
+    assert it.next()? is .None
+
+    // Direct parse test for Template 4.9 (Probability + Statistical) with negative limits
+    let b49: std.bytes.Bytes = std.bytes.Bytes.new()
+    b49.push_u16_be(0u16)
+    b49.push_u16_be(PROD_TEMPLATE_PROBABILITY_STAT)
+    // 25B common
+    b49.push_byte(1u8) // category
+    b49.push_byte(8u8) // parameter (Total Precipitation)
+    b49.push_byte(5u8) // probability forecast
+    b49.push_byte(0u8)
+    b49.push_byte(10u8)
+    b49.push_u16_be(0u16)
+    b49.push_byte(0u8)
+    b49.push_byte(TIME_UNIT_HOUR)
+    b49.push_u32_be(encode_grib_i32(24i32))
+    b49.push_byte(1u8); b49.push_byte(0u8); b49.push_u32_be(0u32)
+    b49.push_byte(255u8); b49.push_byte(0xFFu8); b49.push_u32_be(0xFFFF_FFFFu32)
+    // 13B probability
+    b49.push_byte(1u8); b49.push_byte(3u8); b49.push_byte(2u8)
+    b49.push_byte(encode_grib_i8(1i8)); b49.push_u32_be(encode_grib_i32(-50i32))
+    b49.push_byte(encode_grib_i8(1i8)); b49.push_u32_be(encode_grib_i32(250i32))
+    // 12B statistical header (0 ranges)
+    b49.push_u16_be(2026u16); b49.push_byte(12u8); b49.push_byte(16u8)
+    b49.push_byte(0u8); b49.push_byte(0u8); b49.push_byte(0u8)
+    b49.push_byte(0u8); b49.push_u32_be(0u32)
+
+    let sec4_9: Section4 = Section4.parse_body(b49.view_of())?
+    assert sec4_9.product_template_number == PROD_TEMPLATE_PROBABILITY_STAT
+    match sec4_9.template {
+        .ProbabilityStatistical { common, prob, stat } => {
+            assert common.parameter_category == 1u8 && common.parameter_number == 8u8
+            assert prob.probability_number == 1u8 && prob.total_probabilities == 3u8
+            assert prob.lower_limit_scale == 1i8 && prob.lower_limit_value == -50i32
+            assert prob.upper_limit_scale == 1i8 && prob.upper_limit_value == 250i32
+            assert stat.end_of_interval.day == 16u8
+        }
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multi-Message + Multi-Submessage + Section 6 Bitmap & 254 Reuse
+// ---------------------------------------------------------------------------
+
+test "multi_message_multi_submessage_and_bitmap_254_reuse" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g1: LatLonGrid = LatLonGrid.regular(3u32, 2u32, 50_000_000i32, 0i32, 49_000_000i32, 2_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let g2: LatLonGrid = LatLonGrid.regular(2u32, 2u32, 20_000_000i32, 10_000_000i32, 19_000_000i32, 11_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let p_t: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(103u8, 0i8, 2i32))
+    let p_u: ProductCommon = ProductCommon.forecast(2u8, 2u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(103u8, 0i8, 10i32))
+    let p_v: ProductCommon = ProductCommon.forecast(2u8, 3u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(103u8, 0i8, 10i32))
+
+    let nan: f32 = std.f32.NAN
+    let v_t: [f32; 6] = [280.0f32, nan, 282.0f32, 283.0f32, nan, 285.0f32]
+    let v_u: [f32; 6] = [-4.0f32, nan, 2.0f32, 6.0f32, nan, 10.0f32]
+    let v_v: [f32; 4] = [1.5f32, 2.5f32, 3.5f32, 4.5f32]
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    // Message 0: 3 submessages (Sub 0 with bitmap, Sub 1 reusing Sec3 & bitmap 254, Sub 2 with new Sec3 g2)
+    w.set_grid_latlon(g1)?
+    w.add_field_simple(p_t, 280.0f32, 0i16, 0i16, 8u8, v_t)?
+    w.add_field_simple_reuse_bitmap(p_u, -4.0f32, 0i16, 0i16, 8u8, v_u)?
+    w.set_grid_latlon(g2)?
+    w.add_field_simple(p_v, 1.5f32, -1i16, 0i16, 8u8, v_v)?
+
+    // Message 1: Hydrological discipline, 1 submessage
+    w.begin_message(.Hydrological, Section1Config.noaa_gfs(dt))?
+    w.set_grid_latlon(g2)?
+    w.add_field_simple(p_v, 1.5f32, -1i16, 0i16, 8u8, v_v)?
+    let raw: Vec<u8> = w.finish()?
+
+    // Walk via Grib2MessageIter
+    let mit: Grib2MessageIter = Grib2MessageIter.new(raw.view_of())
+    let .Some(m0) = mit.next()? else { assert false; return }
+    assert m0.msg_index == 0u64 && m0.section0.discipline == .Meteorological
+    let .Some(m1) = mit.next()? else { assert false; return }
+    assert m1.msg_index == 1u64 && m1.section0.discipline == .Hydrological
+    assert mit.next()? is .None
+
+    // Walk via flat Grib2StreamIter
+    let sit: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(sub0) = sit.next()? else { assert false; return }
+    assert sub0.msg_index == 0u64 && sub0.submsg_index == 0u64 && sub0.section6.bitmap_indicator == BITMAP_PRESENT
+
+    let .Some(sub1) = sit.next()? else { assert false; return }
+    assert sub1.msg_index == 0u64 && sub1.submsg_index == 1u64 && sub1.section6.bitmap_indicator == BITMAP_REUSE_PREVIOUS
+    // Verify O(1) bitmap access on reused bitmap
+    let .Some(bm1) = sub1.effective_bitmap else { assert false; return }
+    assert bm1.is_present(0u64) && !bm1.is_present(1u64) && bm1.is_present(2u64)
+    assert bm1.is_present(3u64) && !bm1.is_present(4u64) && bm1.is_present(5u64)
+    assert bm1.count_ones(6u64)? == 4u32
+    // Decode sub1 using reused bitmap
+    let out1: [f32; 6] = [0.0f32; 6]
+    let n1: u64 = decode_values_into(sub1, mut out1)?
+    assert n1 == 6u64
+    assert out1[0u64] == -4.0f32 && out1[1u64].is_nan() && out1[2u64] == 2.0f32
+    assert out1[3u64] == 6.0f32 && out1[4u64].is_nan() && out1[5u64] == 10.0f32
+
+    let .Some(sub2) = sit.next()? else { assert false; return }
+    assert sub2.msg_index == 0u64 && sub2.submsg_index == 2u64 && sub2.section3.num_data_points == 4u32
+
+    let .Some(sub3) = sit.next()? else { assert false; return }
+    assert sub3.msg_index == 1u64 && sub3.submsg_index == 0u64 && sub3.section0.discipline == .Hydrological
+    assert sit.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 6. Framing Corruptions & Truncations (Zero Traps)
+// ---------------------------------------------------------------------------
+
+priv fn expect_msg_err(buf: [u8]) -> Option<Grib2Error> {
+    let _ = Grib2MessageView.parse(buf) catch {
+        e => return .Some(e),
+    }
+    .None
+}
+
+priv fn expect_stream_err(buf: [u8]) -> Option<Grib2Error> {
+    let it: Grib2StreamIter = Grib2StreamIter.new(buf)
+    loop {
+        let opt: Option<SubMessageView> = it.next() catch {
+            e => return .Some(e),
+        }
+        if opt is .None {
+            break
+        }
+    }
+    .None
+}
+
+test "framing_corruptions_and_truncations_return_typed_errors" {
+    // Empty / too short
+    assert expect_msg_err([]) == .Some(.Truncated { needed: 16u64, available: 0u64 })
+    assert expect_msg_err([0x47u8, 0x52u8, 0x49u8]) == .Some(.Truncated { needed: 16u64, available: 3u64 })
+
+    // Build a valid baseline message and corrupt specific fields
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    let g: LatLonGrid = LatLonGrid.regular(2u32, 1u32, 0i32, 0i32, 0i32, 1_000_000i32, 1_000_000u32, 0u32, 0x00u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 0i32, FixedSurface.new(1u8, 0i8, 0i32))
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    w.set_grid_latlon(g)?
+    w.add_field_simple(p, 10.0f32, 0i16, 0i16, 8u8, [10.0f32, 11.0f32])?
+    let valid: Vec<u8> = w.finish()?
+
+    // Bad magic
+    let bad_magic: Vec<u8> = valid.clone()
+    bad_magic[0u64] = 0x58u8
+    assert expect_msg_err(bad_magic.view_of()) == .Some(.InvalidMagic)
+
+    // Wrong edition (GRIB1)
+    let bad_ed: Vec<u8> = valid.clone()
+    bad_ed[7u64] = 1u8
+    assert expect_msg_err(bad_ed.view_of()) == .Some(.UnsupportedEdition { edition: 1u8 })
+
+    // Truncated before end marker
+    assert expect_msg_err(valid.view_of()[0u64..valid.len() - 1u64]) == .Some(.InvalidMessageLength {
+        declared: valid.len(),
+        available: valid.len() - 1u64,
+    })
+
+    // Corrupted end marker "7777" -> "7778"
+    let bad_end: Vec<u8> = valid.clone()
+    bad_end[valid.len() - 1u64] = 0x38u8
+    assert expect_msg_err(bad_end.view_of()) == .Some(.MissingEndMarker)
+
+    // Declared total_length < 20
+    let short_len: Vec<u8> = valid.clone()
+    short_len[15u64] = 19u8
+    assert expect_msg_err(short_len.view_of()) == .Some(.InvalidMessageLength {
+        declared: 19u64,
+        available: valid.len(),
+    })
+
+    // Bitmap indicator 254 on first submessage (no previous bitmap)
+    let bad_reuse: Vec<u8> = valid.clone()
+    // Find Section 6 header (length=6, num=6, ind=255) and flip 255 -> 254
+    let pos: u64 = 16u64 + 21u64 + 72u64 + 34u64 + 21u64
+    assert bad_reuse[pos + 4u64] == 6u8 && bad_reuse[pos + 5u64] == 255u8
+    bad_reuse[pos + 5u64] = 254u8
+    assert expect_stream_err(bad_reuse.view_of()) == .Some(.MissingPreviousBitmap)
+
+    // Unsupported bitmap indicator 123
+    let bad_ind: Vec<u8> = valid.clone()
+    bad_ind[pos + 5u64] = 123u8
+    assert expect_stream_err(bad_ind.view_of()) == .Some(.UnsupportedBitmapIndicator { indicator: 123u8 })
+}
+
+test "earth_shape_codes_0_through_8_and_unknown" {
+    let e0: EarthShape = EarthShape { shape: 0u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e0.radii() == .Some((6367470.0f64, 6367470.0f64))
+    let e1: EarthShape = EarthShape { shape: 1u8, spherical_radius_scale: 1u8, spherical_radius_value: 63712000u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    let .Some((r1a, r1b)) = e1.radii() else { assert false; return }
+    assert approx_eq(r1a, 6371200.0f64, 1.0e-6f64) && approx_eq(r1b, 6371200.0f64, 1.0e-6f64)
+    let e2: EarthShape = EarthShape { shape: 2u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e2.radii() == .Some((6378160.0f64, 6356775.0f64))
+    let e3: EarthShape = EarthShape { shape: 3u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 3u8, major_axis_value: 6378137u32, minor_axis_scale: 3u8, minor_axis_value: 6356752u32 }
+    let .Some((r3a, r3b)) = e3.radii() else { assert false; return }
+    assert approx_eq(r3a, 6378137.0f64, 1.0e-3f64) && approx_eq(r3b, 6356752.0f64, 1.0e-3f64)
+    let e4: EarthShape = EarthShape { shape: 4u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e4.radii() == .Some((6378137.0f64, 6356752.314f64))
+    let e5: EarthShape = EarthShape { shape: 5u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e5.radii() == .Some((6378137.0f64, 6356752.3142f64))
+    let e6: EarthShape = EarthShape.sphere_wmo_default()
+    assert e6.radii() == .Some((6371229.0f64, 6371229.0f64))
+    let e7: EarthShape = EarthShape { shape: 7u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 1u8, major_axis_value: 63781370u32, minor_axis_scale: 1u8, minor_axis_value: 63567523u32 }
+    let .Some((r7a, r7b)) = e7.radii() else { assert false; return }
+    assert approx_eq(r7a, 6378137.0f64, 1.0e-3f64) && approx_eq(r7b, 6356752.3f64, 1.0e-3f64)
+    let e8: EarthShape = EarthShape { shape: 8u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e8.radii() == .Some((6371200.0f64, 6371200.0f64))
+    let e9: EarthShape = EarthShape { shape: 9u8, spherical_radius_scale: 0u8, spherical_radius_value: 0u32, major_axis_scale: 0u8, major_axis_value: 0u32, minor_axis_scale: 0u8, minor_axis_value: 0u32 }
+    assert e9.radii() is .None
+}
+
+test "multi_submessage_repeating_sec2_sec3_and_sec4" {
+    let dt: GribDateTime = GribDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 6u8, minute: 0u8, second: 0u8 }
+    let g1: LatLonGrid = LatLonGrid.regular(2u32, 2u32, 10_000_000i32, 0i32, 9_000_000i32, 1_000_000i32, 1_000_000u32, 1_000_000u32, 0x00u8)
+    let g2: LatLonGrid = LatLonGrid.regular(3u32, 1u32, 20_000_000i32, 0i32, 20_000_000i32, 2_000_000i32, 1_000_000u32, 0u32, 0x00u8)
+    let p: ProductCommon = ProductCommon.forecast(0u8, 0u8, TIME_UNIT_HOUR, 3i32, FixedSurface.new(1u8, 0i8, 0i32))
+
+    let w: Grib2Writer = Grib2Writer.new(.Meteorological, Section1Config.noaa_gfs(dt))
+    // Sub 0: Sec2 ("L1") -> Sec3 (g1) -> Sec4..7
+    w.write_local_use([0x4Cu8, 0x31u8])?
+    w.set_grid_latlon(g1)?
+    w.add_field_simple(p, 0.0f32, 0i16, 0i16, 8u8, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    // Sub 1: Sec4..7 (inherits Sec2 "L1" and Sec3 g1)
+    w.add_field_simple(p, 10.0f32, 0i16, 0i16, 8u8, [10.0f32, 11.0f32, 12.0f32, 13.0f32])?
+    // Sub 2: Sec2 ("L2") -> Sec3 (g2) -> Sec4..7 (replaces Sec2 & Sec3)
+    w.write_local_use([0x4Cu8, 0x32u8])?
+    w.set_grid_latlon(g2)?
+    w.add_field_simple(p, 20.0f32, 0i16, 0i16, 8u8, [20.0f32, 21.0f32, 22.0f32])?
+    let raw: Vec<u8> = w.finish()?
+
+    let it: Grib2StreamIter = Grib2StreamIter.new(raw.view_of())
+    let .Some(s0) = it.next()? else { assert false; return }
+    assert s0.section3.grid_shape() == .Some((2u32, 2u32))
+    let .Some(l0) = s0.section2 else { assert false; return }
+    assert l0.payload[1u64] == 0x31u8
+
+    let .Some(s1) = it.next()? else { assert false; return }
+    assert s1.section3.grid_shape() == .Some((2u32, 2u32))
+    let .Some(l1) = s1.section2 else { assert false; return }
+    assert l1.payload[1u64] == 0x31u8
+
+    let .Some(s2) = it.next()? else { assert false; return }
+    assert s2.section3.grid_shape() == .Some((3u32, 1u32))
+    let .Some(l2) = s2.section2 else { assert false; return }
+    assert l2.payload[1u64] == 0x32u8
+    assert it.next()? is .None
+}
+
+test "bitmap_validation_error_paths" {
+    let bm: BitmapView = BitmapView { bytes: [0b1011_0000u8, 0b1100_0000u8] }
+    // 10 points -> 5 ones (bits 0, 2, 3, 8, 9)
+    assert bm.count_ones(10u64)? == 5u32
+    bm.validate(10u64, 5u32)?
+
+    // Inconsistent popcount (expected 4, actual 5)
+    let got_inconsistent: bool = false
+    bm.validate(10u64, 4u32) catch {
+        Grib2Error.InconsistentBitmap { expected_ones: 4u32, actual_ones: 5u32 } => { got_inconsistent = true },
+        _ => assert false,
+    }
+    assert got_inconsistent
+
+    // Too short bitmap (17 points need 3 bytes, only 2 provided)
+    let got_short: bool = false
+    bm.validate(17u64, 5u32) catch {
+        Grib2Error.InvalidBitmapLength { expected_bytes: 3u64, available_bytes: 2u64 } => { got_short = true },
+        _ => assert false,
+    }
+    assert got_short
+}

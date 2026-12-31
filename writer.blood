@@ -1,0 +1,938 @@
+/// Canonical WMO FM 92 GRIB Edition 2 (GRIB2) writer (`Grib2Writer`) over `std.bytes.Bytes`.
+///
+/// Generates fully WMO-compliant single- and multi-submessage GRIB2 messages (Sections 0–8
+/// with `"GRIB"`, exact patched 64-bit `total_length`, and `"7777"` end marker), 100% readable
+/// by `noritada/grib-rs` (`grib 0.21.2`), `wgrib2`, and `ecCodes`.
+///
+/// Supported templates for emission:
+/// - Section 1: Identification (originating centre, subcentre, table versions, reference time)
+/// - Section 2: Optional Local Use bytes
+/// - Section 3: Template `3.0` (Lat/Lon), `3.10` (Mercator), `3.20` (Polar Stereographic),
+///   `3.30` (Lambert Conformal), `3.40` (Gaussian)
+/// - Section 4: Template `4.0` (Analysis/Forecast), `4.1` (Ensemble), `4.8` (Statistical)
+/// - Section 5/6/7: Template `5.0` (Simple Packing with `R`/`E`/`D`/`bits_per_value` + auto-scale)
+///   and Template `5.4` (IEEE 32-bit & 64-bit), with optional Section 6 bit-map (`0`, `254`, `255`).
+namespace grib2_meteo
+
+// ---------------------------------------------------------------------------
+// Big-Endian MSB-First Bitstream Packer
+// ---------------------------------------------------------------------------
+
+/// MSB-first big-endian bitstream packer appending whole octets into `std.bytes.Bytes`.
+pub struct BitWriter {
+    pub buf: std.bytes.Bytes
+    priv acc: u64
+    priv bits: u32
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.new(), acc: 0u64, bits: 0u32 }
+}
+
+pub fn BitWriter.with_capacity(cap_bytes: u64) -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.with_capacity(cap_bytes), acc: 0u64, bits: 0u32 }
+}
+
+/// Push the lowest `nbits` (`0..=32`) bits of `value` in big-endian MSB-first order.
+@inline
+@overflow(wrap)
+pub fn BitWriter.write_bits(mut w: BitWriter, value: u32, nbits: u32) {
+    if nbits == 0u32 {
+        return
+    }
+    let masked: u64 = if nbits == 32u32 {
+        value.to_u64()
+    } else {
+        (value & ((1u32 << nbits) - 1u32)).to_u64()
+    }
+    w.acc = (w.acc << nbits.to_u64()) | masked
+    w.bits += nbits
+    while w.bits >= 8u32 {
+        w.bits -= 8u32
+        let byte: u8 = ((w.acc >> w.bits.to_u64()) & 0xFFu64).to_u8()
+        w.buf.push_byte(byte)
+    }
+}
+
+/// Flush any trailing partial byte padded with low zero bits and return owned bytes.
+@overflow(wrap)
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    let b: std.bytes.Bytes = w.buf
+    if w.bits > 0u32 {
+        let pad: u32 = 8u32 - w.bits
+        let byte: u8 = ((w.acc << pad.to_u64()) & 0xFFu64).to_u8()
+        b.push_byte(byte)
+    }
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Writer Configuration Structs
+// ---------------------------------------------------------------------------
+
+/// Section 1 configuration for `Grib2Writer`.
+@derive(Copy, Eq, Show)
+pub struct Section1Config {
+    pub originating_center: u16
+    pub subcenter: u16
+    pub master_tables_version: u8
+    pub local_tables_version: u8
+    pub significance_of_ref_time: u8
+    pub ref_time: GribDateTime
+    pub production_status: u8
+    pub data_type: u8
+}
+
+pub fn Section1Config.noaa_gfs(ref_time: GribDateTime) -> Section1Config {
+    Section1Config {
+        originating_center: 7u16,
+        subcenter: 0u16,
+        master_tables_version: 2u8,
+        local_tables_version: 1u8,
+        significance_of_ref_time: 1u8,
+        ref_time,
+        production_status: 0u8,
+        data_type: 1u8,
+    }
+}
+
+/// Convenience constructor for a standard Template `3.0` Latitude/Longitude grid.
+pub fn LatLonGrid.regular(
+    ni: u32,
+    nj: u32,
+    first_lat_microdeg: i32,
+    first_lon_microdeg: i32,
+    last_lat_microdeg: i32,
+    last_lon_microdeg: i32,
+    di_microdeg: u32,
+    dj_microdeg: u32,
+    scanning_mode: u8,
+) -> LatLonGrid {
+    LatLonGrid {
+        earth: EarthShape.sphere_wmo_default(),
+        ni,
+        nj,
+        basic_angle: 0u32,
+        subdivisions: 0xFFFF_FFFFu32,
+        first_lat: first_lat_microdeg,
+        first_lon: first_lon_microdeg,
+        resolution_flags: 0x30u8,
+        last_lat: last_lat_microdeg,
+        last_lon: last_lon_microdeg,
+        di: di_microdeg,
+        dj: dj_microdeg,
+        scanning_mode: ScanningMode { raw: scanning_mode },
+    }
+}
+
+/// Convenience constructor for a Template `4.0` analysis/forecast product descriptor.
+pub fn ProductCommon.forecast(
+    parameter_category: u8,
+    parameter_number: u8,
+    unit_of_time_range: u8,
+    forecast_time: i32,
+    first_surface: FixedSurface,
+) -> ProductCommon {
+    ProductCommon {
+        parameter_category,
+        parameter_number,
+        generating_process_type: 2u8,
+        background_process_id: 0u8,
+        forecast_process_id: 96u8,
+        cutoff_hours: 0u16,
+        cutoff_minutes: 0u8,
+        unit_of_time_range,
+        forecast_time,
+        first_fixed_surface: first_surface,
+        second_fixed_surface: FixedSurface.missing(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section Serialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_earth_shape(mut b: std.bytes.Bytes, e: EarthShape) {
+    b.push_byte(e.shape)
+    b.push_byte(e.spherical_radius_scale)
+    b.push_u32_be(e.spherical_radius_value)
+    b.push_byte(e.major_axis_scale)
+    b.push_u32_be(e.major_axis_value)
+    b.push_byte(e.minor_axis_scale)
+    b.push_u32_be(e.minor_axis_value)
+}
+
+priv fn push_fixed_surface(mut b: std.bytes.Bytes, fs: FixedSurface) {
+    b.push_byte(fs.surface_type)
+    if fs.is_missing {
+        b.push_byte(0xFFu8)
+        b.push_u32_be(0xFFFF_FFFFu32)
+    } else {
+        b.push_byte(encode_grib_i8(fs.scale_factor))
+        b.push_u32_be(encode_grib_i32(fs.scaled_value))
+    }
+}
+
+priv fn push_product_common(mut b: std.bytes.Bytes, c: ProductCommon) {
+    b.push_byte(c.parameter_category)
+    b.push_byte(c.parameter_number)
+    b.push_byte(c.generating_process_type)
+    b.push_byte(c.background_process_id)
+    b.push_byte(c.forecast_process_id)
+    b.push_u16_be(c.cutoff_hours)
+    b.push_byte(c.cutoff_minutes)
+    b.push_byte(c.unit_of_time_range)
+    b.push_u32_be(encode_grib_i32(c.forecast_time))
+    push_fixed_surface(mut b, c.first_fixed_surface)
+    push_fixed_surface(mut b, c.second_fixed_surface)
+}
+
+priv fn push_section3_latlon(mut b: std.bytes.Bytes, g: LatLonGrid) fails { Grib2Error } {
+    let npts_u64: u64 = checked_mul_u64(g.ni.to_u64(), g.nj.to_u64())?
+    if npts_u64 == 0u64 || npts_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(72u32)
+    b.push_byte(3u8)
+    b.push_byte(0u8)
+    b.push_u32_be(npts_u64.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(GRID_TEMPLATE_LATLON)
+    push_earth_shape(mut b, g.earth)
+    b.push_u32_be(g.ni)
+    b.push_u32_be(g.nj)
+    b.push_u32_be(g.basic_angle)
+    b.push_u32_be(g.subdivisions)
+    b.push_u32_be(encode_grib_i32(g.first_lat))
+    b.push_u32_be(encode_grib_i32(g.first_lon))
+    b.push_byte(g.resolution_flags)
+    b.push_u32_be(encode_grib_i32(g.last_lat))
+    b.push_u32_be(encode_grib_i32(g.last_lon))
+    b.push_u32_be(g.di)
+    b.push_u32_be(g.dj)
+    b.push_byte(g.scanning_mode.raw)
+}
+
+priv fn push_section3_mercator(mut b: std.bytes.Bytes, g: MercatorGrid) fails { Grib2Error } {
+    let npts_u64: u64 = checked_mul_u64(g.ni.to_u64(), g.nj.to_u64())?
+    if npts_u64 == 0u64 || npts_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(72u32)
+    b.push_byte(3u8)
+    b.push_byte(0u8)
+    b.push_u32_be(npts_u64.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(GRID_TEMPLATE_MERCATOR)
+    push_earth_shape(mut b, g.earth)
+    b.push_u32_be(g.ni)
+    b.push_u32_be(g.nj)
+    b.push_u32_be(encode_grib_i32(g.first_lat))
+    b.push_u32_be(encode_grib_i32(g.first_lon))
+    b.push_byte(g.resolution_flags)
+    b.push_u32_be(encode_grib_i32(g.lad))
+    b.push_u32_be(encode_grib_i32(g.last_lat))
+    b.push_u32_be(encode_grib_i32(g.last_lon))
+    b.push_byte(g.scanning_mode.raw)
+    b.push_u32_be(g.orientation)
+    b.push_u32_be(g.di)
+    b.push_u32_be(g.dj)
+}
+
+priv fn push_section3_polar_stereographic(mut b: std.bytes.Bytes, g: PolarStereographicGrid) fails { Grib2Error } {
+    let npts_u64: u64 = checked_mul_u64(g.ni.to_u64(), g.nj.to_u64())?
+    if npts_u64 == 0u64 || npts_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(65u32)
+    b.push_byte(3u8)
+    b.push_byte(0u8)
+    b.push_u32_be(npts_u64.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(GRID_TEMPLATE_POLAR_STEREOGRAPHIC)
+    push_earth_shape(mut b, g.earth)
+    b.push_u32_be(g.ni)
+    b.push_u32_be(g.nj)
+    b.push_u32_be(encode_grib_i32(g.first_lat))
+    b.push_u32_be(encode_grib_i32(g.first_lon))
+    b.push_byte(g.resolution_flags)
+    b.push_u32_be(encode_grib_i32(g.lad))
+    b.push_u32_be(encode_grib_i32(g.lov))
+    b.push_u32_be(g.dx)
+    b.push_u32_be(g.dy)
+    b.push_byte(g.projection_centre)
+    b.push_byte(g.scanning_mode.raw)
+}
+
+priv fn push_section3_lambert(mut b: std.bytes.Bytes, g: LambertConformalGrid) fails { Grib2Error } {
+    let npts_u64: u64 = checked_mul_u64(g.ni.to_u64(), g.nj.to_u64())?
+    if npts_u64 == 0u64 || npts_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(81u32)
+    b.push_byte(3u8)
+    b.push_byte(0u8)
+    b.push_u32_be(npts_u64.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(GRID_TEMPLATE_LAMBERT_CONFORMAL)
+    push_earth_shape(mut b, g.earth)
+    b.push_u32_be(g.ni)
+    b.push_u32_be(g.nj)
+    b.push_u32_be(encode_grib_i32(g.first_lat))
+    b.push_u32_be(encode_grib_i32(g.first_lon))
+    b.push_byte(g.resolution_flags)
+    b.push_u32_be(encode_grib_i32(g.lad))
+    b.push_u32_be(encode_grib_i32(g.lov))
+    b.push_u32_be(g.dx)
+    b.push_u32_be(g.dy)
+    b.push_byte(g.projection_centre)
+    b.push_byte(g.scanning_mode.raw)
+    b.push_u32_be(encode_grib_i32(g.latin1))
+    b.push_u32_be(encode_grib_i32(g.latin2))
+    b.push_u32_be(encode_grib_i32(g.south_pole_lat))
+    b.push_u32_be(encode_grib_i32(g.south_pole_lon))
+}
+
+priv fn push_section3_gaussian(mut b: std.bytes.Bytes, g: GaussianGrid) fails { Grib2Error } {
+    let npts_u64: u64 = checked_mul_u64(g.ni.to_u64(), g.nj.to_u64())?
+    if npts_u64 == 0u64 || npts_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(72u32)
+    b.push_byte(3u8)
+    b.push_byte(0u8)
+    b.push_u32_be(npts_u64.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(GRID_TEMPLATE_GAUSSIAN)
+    push_earth_shape(mut b, g.earth)
+    b.push_u32_be(g.ni)
+    b.push_u32_be(g.nj)
+    b.push_u32_be(g.basic_angle)
+    b.push_u32_be(g.subdivisions)
+    b.push_u32_be(encode_grib_i32(g.first_lat))
+    b.push_u32_be(encode_grib_i32(g.first_lon))
+    b.push_byte(g.resolution_flags)
+    b.push_u32_be(encode_grib_i32(g.last_lat))
+    b.push_u32_be(encode_grib_i32(g.last_lon))
+    b.push_u32_be(g.di)
+    b.push_u32_be(g.n)
+    b.push_byte(g.scanning_mode.raw)
+}
+
+priv fn push_section4_t0(mut b: std.bytes.Bytes, c: ProductCommon) {
+    b.push_u32_be(34u32)
+    b.push_byte(4u8)
+    b.push_u16_be(0u16)
+    b.push_u16_be(PROD_TEMPLATE_ANALYSIS)
+    push_product_common(mut b, c)
+}
+
+priv fn push_section4_t1(mut b: std.bytes.Bytes, c: ProductCommon, ens: EnsembleInfo) {
+    b.push_u32_be(37u32)
+    b.push_byte(4u8)
+    b.push_u16_be(0u16)
+    b.push_u16_be(PROD_TEMPLATE_ENSEMBLE)
+    push_product_common(mut b, c)
+    b.push_byte(ens.ensemble_type)
+    b.push_byte(ens.perturbation_number)
+    b.push_byte(ens.num_forecasts)
+}
+
+priv fn push_section4_t8(
+    mut b: std.bytes.Bytes,
+    c: ProductCommon,
+    end_time: GribDateTime,
+    num_missing: u32,
+    procs: [StatisticalProcess],
+) fails { Grib2Error } {
+    if procs.len() > 255u64 {
+        fail .InvalidWriterInput
+    }
+    let sec_len: u64 = 46u64 + procs.len() * 12u64
+    b.push_u32_be(sec_len.to_u32())
+    b.push_byte(4u8)
+    b.push_u16_be(0u16)
+    b.push_u16_be(PROD_TEMPLATE_STATISTICAL)
+    push_product_common(mut b, c)
+    b.push_u16_be(end_time.year)
+    b.push_byte(end_time.month)
+    b.push_byte(end_time.day)
+    b.push_byte(end_time.hour)
+    b.push_byte(end_time.minute)
+    b.push_byte(end_time.second)
+    b.push_byte(procs.len().to_u8())
+    b.push_u32_be(num_missing)
+    let i: u64 = 0u64
+    while i < procs.len() {
+        let p: StatisticalProcess = procs[i]
+        b.push_byte(p.statistical_process_type)
+        b.push_byte(p.time_increment_type)
+        b.push_byte(p.time_range_unit)
+        b.push_u32_be(p.time_range_len)
+        b.push_byte(p.time_increment_unit)
+        b.push_u32_be(p.time_increment_len)
+        i += 1u64
+    }
+}
+
+priv fn push_section5_simple(
+    mut b: std.bytes.Bytes,
+    num_values: u32,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+) {
+    b.push_u32_be(21u32)
+    b.push_byte(5u8)
+    b.push_u32_be(num_values)
+    b.push_u16_be(DATA_TEMPLATE_SIMPLE)
+    b.push_u32_be(ref_val.to_bits())
+    b.push_u16_be(encode_grib_i16(binary_scale))
+    b.push_u16_be(encode_grib_i16(decimal_scale))
+    b.push_byte(bits_per_value)
+    b.push_byte(0u8)
+}
+
+priv fn push_section5_ieee(mut b: std.bytes.Bytes, num_values: u32, precision: u8) {
+    b.push_u32_be(12u32)
+    b.push_byte(5u8)
+    b.push_u32_be(num_values)
+    b.push_u16_be(DATA_TEMPLATE_IEEE)
+    b.push_byte(precision)
+}
+
+priv fn push_section6_none(mut b: std.bytes.Bytes) {
+    b.push_u32_be(6u32)
+    b.push_byte(6u8)
+    b.push_byte(BITMAP_NONE)
+}
+
+priv fn push_section6_reuse(mut b: std.bytes.Bytes) {
+    b.push_u32_be(6u32)
+    b.push_byte(6u8)
+    b.push_byte(BITMAP_REUSE_PREVIOUS)
+}
+
+priv fn push_section6_bitmap(mut b: std.bytes.Bytes, bitmap: [u8]) fails { Grib2Error } {
+    let sec_len: u64 = checked_add_u64(6u64, bitmap.len())?
+    if sec_len > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(sec_len.to_u32())
+    b.push_byte(6u8)
+    b.push_byte(BITMAP_PRESENT)
+    b.push_bytes(bitmap)
+}
+
+priv fn push_section7(mut b: std.bytes.Bytes, payload: [u8]) fails { Grib2Error } {
+    let sec_len: u64 = checked_add_u64(5u64, payload.len())?
+    if sec_len > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    b.push_u32_be(sec_len.to_u32())
+    b.push_byte(7u8)
+    b.push_bytes(payload)
+}
+
+/// Build an MSB-first Section 6 bit-map from `[f32]` (1 = non-NaN, 0 = NaN).
+/// Returns `(has_any_nan, num_present, bitmap_bytes)`.
+priv fn build_bitmap_f32(values: [f32]) -> (bool, u32, Vec<u8>) {
+    let n: u64 = values.len()
+    let has_nan: bool = false
+    let present: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if values[i].is_nan() {
+            has_nan = true
+        } else {
+            present += 1u32
+        }
+        i += 1u64
+    }
+    if !has_nan {
+        return (false, present, Vec.new<u8>())
+    }
+    let bm_len: u64 = div_ceil_u64(n, 8u64)
+    let bm: Vec<u8> = Vec.with_capacity<u8>(bm_len)
+    let bi: u64 = 0u64
+    while bi < bm_len {
+        let byte: u8 = 0u8
+        let bit: u8 = 0u8
+        while bit < 8u8 {
+            let idx: u64 = (bi << 3u64) + bit.to_u64()
+            if idx < n && !values[idx].is_nan() {
+                byte = byte | (0x80u8 >> bit)
+            }
+            bit += 1u8
+        }
+        bm.push(byte)
+        bi += 1u64
+    }
+    (true, present, bm)
+}
+
+/// Build an MSB-first Section 6 bit-map from `[f64]` (1 = non-NaN, 0 = NaN).
+priv fn build_bitmap_f64(values: [f64]) -> (bool, u32, Vec<u8>) {
+    let n: u64 = values.len()
+    let has_nan: bool = false
+    let present: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if values[i].is_nan() {
+            has_nan = true
+        } else {
+            present += 1u32
+        }
+        i += 1u64
+    }
+    if !has_nan {
+        return (false, present, Vec.new<u8>())
+    }
+    let bm_len: u64 = div_ceil_u64(n, 8u64)
+    let bm: Vec<u8> = Vec.with_capacity<u8>(bm_len)
+    let bi: u64 = 0u64
+    while bi < bm_len {
+        let byte: u8 = 0u8
+        let bit: u8 = 0u8
+        while bit < 8u8 {
+            let idx: u64 = (bi << 3u64) + bit.to_u64()
+            if idx < n && !values[idx].is_nan() {
+                byte = byte | (0x80u8 >> bit)
+            }
+            bit += 1u8
+        }
+        bm.push(byte)
+        bi += 1u64
+    }
+    (true, present, bm)
+}
+
+// ---------------------------------------------------------------------------
+// GRIB2 Message Writer
+// ---------------------------------------------------------------------------
+
+/// Stateful WMO FM 92 GRIB2 writer producing one or more complete GRIB2 messages.
+pub struct Grib2Writer {
+    pub buf: std.bytes.Bytes
+    priv msg_start: u64
+    priv in_message: bool
+    priv current_grid_points: u32
+    priv has_grid: bool
+    priv has_submessage: bool
+    priv has_bitmap: bool
+}
+
+/// Start a new GRIB2 writer with an initial message opened (Section 0 + Section 1).
+pub fn Grib2Writer.new(discipline: Discipline, sec1: Section1Config) -> Grib2Writer {
+    let w: Grib2Writer = Grib2Writer {
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        msg_start: 0u64,
+        in_message: false,
+        current_grid_points: 0u32,
+        has_grid: false,
+        has_submessage: false,
+        has_bitmap: false,
+    }
+    w.open_message(discipline, sec1)
+    w
+}
+
+/// Open a new GRIB2 message in the stream (closes any prior open message with `"7777"`).
+pub fn Grib2Writer.begin_message(mut w: Grib2Writer, discipline: Discipline, sec1: Section1Config) fails { Grib2Error } {
+    if w.in_message {
+        w.close_message()?
+    }
+    w.open_message(discipline, sec1)
+}
+
+priv fn Grib2Writer.open_message(mut w: Grib2Writer, discipline: Discipline, sec1: Section1Config) {
+    w.msg_start = w.buf.len()
+    // Section 0 (16 bytes; total_length patched at close_message/finish)
+    w.buf.push_bytes(GRIB_MAGIC)
+    w.buf.push_u16_be(0u16)
+    w.buf.push_byte(discipline.to_raw())
+    w.buf.push_byte(2u8)
+    w.buf.push_u64_be(0u64)
+
+    // Section 1 (21 bytes)
+    w.buf.push_u32_be(21u32)
+    w.buf.push_byte(1u8)
+    w.buf.push_u16_be(sec1.originating_center)
+    w.buf.push_u16_be(sec1.subcenter)
+    w.buf.push_byte(sec1.master_tables_version)
+    w.buf.push_byte(sec1.local_tables_version)
+    w.buf.push_byte(sec1.significance_of_ref_time)
+    w.buf.push_u16_be(sec1.ref_time.year)
+    w.buf.push_byte(sec1.ref_time.month)
+    w.buf.push_byte(sec1.ref_time.day)
+    w.buf.push_byte(sec1.ref_time.hour)
+    w.buf.push_byte(sec1.ref_time.minute)
+    w.buf.push_byte(sec1.ref_time.second)
+    w.buf.push_byte(sec1.production_status)
+    w.buf.push_byte(sec1.data_type)
+
+    w.in_message = true
+    w.current_grid_points = 0u32
+    w.has_grid = false
+    w.has_submessage = false
+    w.has_bitmap = false
+}
+
+/// Emit an optional Section 2 (Local Use) before the next Section 3.
+pub fn Grib2Writer.write_local_use(mut w: Grib2Writer, payload: [u8]) fails { Grib2Error } {
+    if !w.in_message {
+        fail .InvalidWriterInput
+    }
+    let sec_len: u64 = checked_add_u64(5u64, payload.len())?
+    if sec_len > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_u32_be(sec_len.to_u32())
+    w.buf.push_byte(2u8)
+    w.buf.push_bytes(payload)
+}
+
+/// Emit Section 3 (Template `3.0` Lat/Lon) as the active grid for subsequent submessages.
+pub fn Grib2Writer.set_grid_latlon(mut w: Grib2Writer, g: LatLonGrid) fails { Grib2Error } {
+    if !w.in_message { fail .InvalidWriterInput }
+    push_section3_latlon(mut w.buf, g)?
+    w.current_grid_points = g.ni * g.nj
+    w.has_grid = true
+}
+
+/// Emit Section 3 (Template `3.10` Mercator) as the active grid.
+pub fn Grib2Writer.set_grid_mercator(mut w: Grib2Writer, g: MercatorGrid) fails { Grib2Error } {
+    if !w.in_message { fail .InvalidWriterInput }
+    push_section3_mercator(mut w.buf, g)?
+    w.current_grid_points = g.ni * g.nj
+    w.has_grid = true
+}
+
+/// Emit Section 3 (Template `3.20` Polar Stereographic) as the active grid.
+pub fn Grib2Writer.set_grid_polar_stereographic(mut w: Grib2Writer, g: PolarStereographicGrid) fails { Grib2Error } {
+    if !w.in_message { fail .InvalidWriterInput }
+    push_section3_polar_stereographic(mut w.buf, g)?
+    w.current_grid_points = g.ni * g.nj
+    w.has_grid = true
+}
+
+/// Emit Section 3 (Template `3.30` Lambert Conformal) as the active grid.
+pub fn Grib2Writer.set_grid_lambert(mut w: Grib2Writer, g: LambertConformalGrid) fails { Grib2Error } {
+    if !w.in_message { fail .InvalidWriterInput }
+    push_section3_lambert(mut w.buf, g)?
+    w.current_grid_points = g.ni * g.nj
+    w.has_grid = true
+}
+
+/// Emit Section 3 (Template `3.40` Gaussian) as the active grid.
+pub fn Grib2Writer.set_grid_gaussian(mut w: Grib2Writer, g: GaussianGrid) fails { Grib2Error } {
+    if !w.in_message { fail .InvalidWriterInput }
+    push_section3_gaussian(mut w.buf, g)?
+    w.current_grid_points = g.ni * g.nj
+    w.has_grid = true
+}
+
+/// Write a submessage using Template `4.0` + Template `5.0` Simple Packing with explicit `R`/`E`/`D`/`bpv`.
+/// Any `NaN` in `values` automatically generates a Section 6 bit-map (`indicator = 0`);
+/// otherwise `indicator = 255` (no bit-map) is emitted.
+pub fn Grib2Writer.add_field_simple(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    values: [f32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || bits_per_value > 32u8 {
+        fail .InvalidWriterInput
+    }
+    if values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t0(mut w.buf, prod)
+    w.emit_data_simple(ref_val, binary_scale, decimal_scale, bits_per_value, values, false)?
+}
+
+/// Write a submessage using Template `4.0` + Template `5.0` Simple Packing from pre-quantized
+/// unsigned integer codes `packed_codes` and an optional explicit bit-map (`indicator = 0`, `254`, or `255`).
+pub fn Grib2Writer.add_field_simple_codes(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    bitmap_indicator: u8,
+    bitmap_bytes: [u8],
+    packed_codes: [u32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || bits_per_value > 32u8 {
+        fail .InvalidWriterInput
+    }
+    let n_total: u64 = w.current_grid_points.to_u64()
+    if bitmap_indicator == BITMAP_NONE {
+        if packed_codes.len() != n_total {
+            fail .InvalidWriterInput
+        }
+    } else if bitmap_indicator == BITMAP_PRESENT {
+        let bm: BitmapView = BitmapView { bytes: bitmap_bytes }
+        bm.validate(n_total, packed_codes.len().to_u32())?
+    } else if bitmap_indicator == BITMAP_REUSE_PREVIOUS {
+        if !w.has_bitmap {
+            fail .MissingPreviousBitmap
+        }
+    } else {
+        fail .UnsupportedBitmapIndicator { indicator: bitmap_indicator }
+    }
+
+    push_section4_t0(mut w.buf, prod)
+    push_section5_simple(mut w.buf, packed_codes.len().to_u32(), ref_val, binary_scale, decimal_scale, bits_per_value)
+
+    if bitmap_indicator == BITMAP_NONE {
+        push_section6_none(mut w.buf)
+    } else if bitmap_indicator == BITMAP_PRESENT {
+        push_section6_bitmap(mut w.buf, bitmap_bytes)?
+        w.has_bitmap = true
+    } else {
+        push_section6_reuse(mut w.buf)
+    }
+
+    if bits_per_value == 0u8 {
+        push_section7(mut w.buf, [])?
+    } else {
+        let cap: u64 = div_ceil_u64(packed_codes.len() * bits_per_value.to_u64(), 8u64)
+        let bw: BitWriter = BitWriter.with_capacity(cap)
+        let nb: u32 = bits_per_value.to_u32()
+        let i: u64 = 0u64
+        while i < packed_codes.len() {
+            bw.write_bits(packed_codes[i], nb)
+            i += 1u64
+        }
+        let payload: Vec<u8> = bw.finish()
+        push_section7(mut w.buf, payload.view_of())?
+    }
+    w.has_submessage = true
+}
+
+/// Write a submessage using Template `4.1` (Ensemble) + Template `5.0` Simple Packing.
+pub fn Grib2Writer.add_ensemble_simple(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    ens: EnsembleInfo,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    values: [f32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || bits_per_value > 32u8 {
+        fail .InvalidWriterInput
+    }
+    if values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t1(mut w.buf, prod, ens)
+    w.emit_data_simple(ref_val, binary_scale, decimal_scale, bits_per_value, values, false)?
+}
+
+/// Write a submessage using Template `4.8` (Statistical) + Template `5.0` Simple Packing.
+pub fn Grib2Writer.add_statistical_simple(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    end_time: GribDateTime,
+    num_missing: u32,
+    procs: [StatisticalProcess],
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    values: [f32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || bits_per_value > 32u8 {
+        fail .InvalidWriterInput
+    }
+    if values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t8(mut w.buf, prod, end_time, num_missing, procs)?
+    w.emit_data_simple(ref_val, binary_scale, decimal_scale, bits_per_value, values, false)?
+}
+
+/// Write a submessage using Template `4.0` + Template `5.0` Simple Packing reusing the previous
+/// Section 6 bit-map (`indicator = 254`).
+pub fn Grib2Writer.add_field_simple_reuse_bitmap(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    values: [f32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || !w.has_bitmap || bits_per_value > 32u8 {
+        fail .InvalidWriterInput
+    }
+    if values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t0(mut w.buf, prod)
+    w.emit_data_simple(ref_val, binary_scale, decimal_scale, bits_per_value, values, true)?
+}
+
+priv fn Grib2Writer.emit_data_simple(
+    mut w: Grib2Writer,
+    ref_val: f32,
+    binary_scale: i16,
+    decimal_scale: i16,
+    bits_per_value: u8,
+    values: [f32],
+    reuse_bitmap: bool,
+) fails { Grib2Error } {
+    let (has_nan, num_present, bm_vec) = build_bitmap_f32(values)
+    push_section5_simple(mut w.buf, num_present, ref_val, binary_scale, decimal_scale, bits_per_value)
+
+    if reuse_bitmap {
+        push_section6_reuse(mut w.buf)
+    } else if has_nan {
+        push_section6_bitmap(mut w.buf, bm_vec.view_of())?
+        w.has_bitmap = true
+    } else {
+        push_section6_none(mut w.buf)
+    }
+
+    if bits_per_value == 0u8 {
+        push_section7(mut w.buf, [])?
+        w.has_submessage = true
+        return
+    }
+
+    let ten_d: f64 = pow10_f64(decimal_scale.to_i32())
+    let inv_two_e: f64 = 1.0f64 / pow2_f32(binary_scale).to_f64()
+    let ref64: f64 = ref_val.to_f64()
+    let max_code: u64 = if bits_per_value == 32u8 {
+        0xFFFF_FFFFu64
+    } else {
+        (1u64 << bits_per_value.to_u64()) - 1u64
+    }
+    let cap: u64 = div_ceil_u64(num_present.to_u64() * bits_per_value.to_u64(), 8u64)
+    let bw: BitWriter = BitWriter.with_capacity(cap)
+    let nb: u32 = bits_per_value.to_u32()
+
+    let i: u64 = 0u64
+    while i < values.len() {
+        let v: f32 = values[i]
+        if !v.is_nan() {
+            let scaled: f64 = ((v.to_f64() * ten_d) - ref64) * inv_two_e
+            let rounded: f64 = scaled.round()
+            let code: u32 = if rounded <= 0.0f64 {
+                0u32
+            } else if rounded >= max_code.to_f64() {
+                max_code.to_u32()
+            } else {
+                rounded.to_u64().to_u32()
+            }
+            bw.write_bits(code, nb)
+        }
+        i += 1u64
+    }
+    let payload: Vec<u8> = bw.finish()
+    push_section7(mut w.buf, payload.view_of())?
+    w.has_submessage = true
+}
+
+/// Write a submessage using Template `4.0` + Template `5.4` IEEE 32-bit Floating Point.
+/// Any `NaN` in `values` automatically generates a Section 6 bit-map.
+pub fn Grib2Writer.add_field_ieee_f32(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    values: [f32],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t0(mut w.buf, prod)
+    let (has_nan, num_present, bm_vec) = build_bitmap_f32(values)
+    push_section5_ieee(mut w.buf, num_present, IEEE_PRECISION_F32)
+    if has_nan {
+        push_section6_bitmap(mut w.buf, bm_vec.view_of())?
+        w.has_bitmap = true
+    } else {
+        push_section6_none(mut w.buf)
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_present.to_u64() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let v: f32 = values[i]
+        if !v.is_nan() {
+            payload.push_u32_be(v.to_bits())
+        }
+        i += 1u64
+    }
+    push_section7(mut w.buf, payload.view_of())?
+    w.has_submessage = true
+}
+
+/// Write a submessage using Template `4.0` + Template `5.4` IEEE 64-bit Floating Point.
+pub fn Grib2Writer.add_field_ieee_f64(
+    mut w: Grib2Writer,
+    prod: ProductCommon,
+    values: [f64],
+) fails { Grib2Error } {
+    if !w.in_message || !w.has_grid || values.len() != w.current_grid_points.to_u64() {
+        fail .InvalidWriterInput
+    }
+    push_section4_t0(mut w.buf, prod)
+    let (has_nan, num_present, bm_vec) = build_bitmap_f64(values)
+    push_section5_ieee(mut w.buf, num_present, IEEE_PRECISION_F64)
+    if has_nan {
+        push_section6_bitmap(mut w.buf, bm_vec.view_of())?
+        w.has_bitmap = true
+    } else {
+        push_section6_none(mut w.buf)
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_present.to_u64() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let v: f64 = values[i]
+        if !v.is_nan() {
+            payload.push_u64_be(v.to_bits())
+        }
+        i += 1u64
+    }
+    push_section7(mut w.buf, payload.view_of())?
+    w.has_submessage = true
+}
+
+priv fn Grib2Writer.close_message(mut w: Grib2Writer) fails { Grib2Error } {
+    if !w.in_message || !w.has_submessage {
+        fail .InvalidWriterInput
+    }
+    // Append Section 8 end marker "7777"
+    w.buf.push_bytes(GRIB_END_MAGIC)
+    let total_len: u64 = w.buf.len() - w.msg_start
+    // Patch Section 0 bytes 8..16 with exact total_length (big-endian u64)
+    let hdr_len_slice: [u8] = w.buf.slice_mut(w.msg_start + 8u64, w.msg_start + 16u64)
+    hdr_len_slice[0u64] = ((total_len >> 56u64) & 0xFFu64).to_u8()
+    hdr_len_slice[1u64] = ((total_len >> 48u64) & 0xFFu64).to_u8()
+    hdr_len_slice[2u64] = ((total_len >> 40u64) & 0xFFu64).to_u8()
+    hdr_len_slice[3u64] = ((total_len >> 32u64) & 0xFFu64).to_u8()
+    hdr_len_slice[4u64] = ((total_len >> 24u64) & 0xFFu64).to_u8()
+    hdr_len_slice[5u64] = ((total_len >> 16u64) & 0xFFu64).to_u8()
+    hdr_len_slice[6u64] = ((total_len >> 8u64) & 0xFFu64).to_u8()
+    hdr_len_slice[7u64] = (total_len & 0xFFu64).to_u8()
+    w.in_message = false
+}
+
+/// Finalize the open GRIB2 message (appending `"7777"` and patching Section 0 `total_length`)
+/// and return the complete byte stream as `Vec<u8>`.
+pub fn Grib2Writer.finish(move w: Grib2Writer) -> Vec<u8> fails { Grib2Error } {
+    w.close_message()?
+    w.buf.into_vec()
+}
