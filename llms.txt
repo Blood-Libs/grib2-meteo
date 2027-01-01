@@ -1,0 +1,26 @@
+# grib2-meteo (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc WMO FM 92 GRIB Edition 2 (GRIB2) meteorological grid codec: Sections 0-8, 5 projections (LatLon/Mercator/Polar/Lambert/Gaussian), Packing 5.0/5.2/5.3/5.4 & Grib2Writer
+
+- Version: v0.1.0
+- Package name: grib2_meteo
+- Install: `blood pkg add github:Blood-Libs/grib2-meteo@v0.1.0 --name grib2_meteo`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/grib2-meteo
+- Docs: https://blood-libs.github.io/grib2-meteo/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.166 ms vs Rust 0.309 ms (1.87x Rust/Blood)
+- WASM32: Blood 0.214 ms vs Rust 0.778 ms
+- Native ELF: Blood 179.2 KiB vs Rust 348.3 KiB (-49%)
+- Peak RSS: Blood 1836 KiB vs Rust 2388 KiB (-23%)
+
+## Modules (5 source files, 6339 LOC, 22 pub fn)
+- `decoder.blood` (867 LOC, 2 pub fn, 1 pub types)
+- `error.blood` (327 LOC, 18 pub fn, 2 pub types)
+- `grid.blood` (809 LOC, 2 pub fn, 7 pub types)
+- `sections.blood` (1671 LOC, 0 pub fn, 76 pub types)
+- `writer.blood` (938 LOC, 0 pub fn, 3 pub types)
